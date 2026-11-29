@@ -7,7 +7,7 @@ import { upsertUserSmart } from "./db.js";
 import { logger } from "../lib/logger.js";
 
 import { handleVerifyCommand, handleVerifyStart, handleVerifyModal, handleVerifyAccept, handleVerifyReject, handleVerifyRejectReason, handleVerifyRevoke, handleVerifyDismiss, handleVerifyUnlinkAccount, handleAdminVerifyCommand, handleUnlinkRedditCommand, handleUnlinkRedditAutocomplete } from "./handlers/verification.js";
-import { handleCreateTaskCommand, handleTaskCreateModal, handleTaskClaim, handleTaskDetails, handleAssignTaskCommand, handleClaimSubmit, handleClaimCopy, handleClaimReject, handleClaimRejectModal, handleClaimSubmitModal, handleSubAccept, handleSubReject, handleSubFlag, handleSubReviewReason, handleCampaignClaimNext, handleSubEdit, handleSubEditModal } from "./handlers/tasks.js";
+import { handleCreateTaskCommand, handleTaskCreateModal, handleTaskClaim, handleTaskDetails, handleAssignTaskCommand, handleClaimSubmit, handleClaimCopy, handleClaimReject, handleClaimRejectModal, handleClaimCommentRemoved, handleClaimSubmitModal, handleSubAccept, handleSubReject, handleSubFlag, handleSubReviewReason, handleCampaignClaimNext, handleSubEdit, handleSubEditModal } from "./handlers/tasks.js";
 import { handleWalletCommand, handleSetupI, handleSetGcash, handleSetWallet, handleSetPaypal, handleAdminSetUpi, handleAdminSetGcash, handleAdminSetWallet, handleAdminSetPaypal, handleMyPaymentCommand } from "./handlers/wallet.js";
 import { handleSetupCommand, handleAddMod, handleRemoveMod, handleAddAdmin, handleFlagUser, handleUnflagUser, handleDisableClaim, handleEnableClaim, handleAddBalance, handleRemoveBalance, handleNotifyWalletMigration, handleCheckSubmission, handleSubmissionCommand, handleSubmissionSelect, handleApproveSubmission, handleReopenSlot, handleProcessHolds, handleEarlyPayout, handleForcePayout, handleRequeueCommand, handleVerifiedListCommand, handleClearTasksCommand } from "./handlers/admin.js";
 import { handleMyStatusCommand } from "./handlers/mystatus.js";
@@ -207,6 +207,7 @@ export function registerInteractionHandler(client: Client) {
           if (action === "copytitle") return await timed(tag, () => handleClaimCopy(interaction, parseInt(p1), "title"));
           if (action === "copybody") return await timed(tag, () => handleClaimCopy(interaction, parseInt(p1), "body"));
           if (action === "reject") return await timed(tag, () => handleClaimReject(interaction, parseInt(p1)));
+          if (action === "commentremoved") return await timed(tag, () => handleClaimCommentRemoved(interaction, parseInt(p1)));
         }
 
         // Disabled placeholder buttons we put on a workspace message after

@@ -31,6 +31,14 @@ import { randomBytes } from "node:crypto";
 import { normalizeTaskInput, createTaskAndPost, buildSharedTaskEmbed, buildPublicTaskEmbed, buildPublicButtons, formatTaskCreator, buildCampaignProgressEmbed, refreshCampaignSummary } from "../task-creation.js";
 
 
+function buildButtonRows(buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder>[] {
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  for (let i = 0; i < buttons.length; i += 5) {
+    rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons.slice(i, i + 5)));
+  }
+  return rows;
+}
+
 const buildTaskEmbed = buildSharedTaskEmbed;
 
 // ---------------------------------------------------------------------------
@@ -1032,10 +1040,10 @@ export async function handleTaskClaim(
   // is logged to #rejected-tasks.
   wsButtons.push(
     new ButtonBuilder().setCustomId(`claim:reject:${claim.id}`).setLabel("Reject Task").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`claim:commentremoved:${claim.id}`).setLabel("Comment Removed").setStyle(ButtonStyle.Secondary),
   );
 
-  const wsRow = new ActionRowBuilder<ButtonBuilder>().addComponents(wsButtons);
-  const wsMsg = await workspaceCh.send({ embeds: [wsEmbed], components: [wsRow] });
+  const wsMsg = await workspaceCh.send({ embeds: [wsEmbed], components: buildButtonRows(wsButtons) });
   await db.update(claims).set({ workspaceMessageId: wsMsg.id }).where(eq(claims.id, claim.id));
 
   // Ephemeral reply to the claimer with FULL task details (instructions,
@@ -1257,14 +1265,14 @@ export async function handleAssignTaskCommand(interaction: ChatInputCommandInter
     );
   }
   wsButtons.push(
-    new ButtonBuilder().setCustomId(`claim:reject:${claim.id}`).setLabel("Reject Task").setStyle(ButtonStyle.Danger)
+    new ButtonBuilder().setCustomId(`claim:reject:${claim.id}`).setLabel("Reject Task").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`claim:commentremoved:${claim.id}`).setLabel("Comment Removed").setStyle(ButtonStyle.Secondary),
   );
 
-  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(wsButtons);
   const sentMsg = await workspaceCh.send({
     content: `<@${targetUser.id}> You have been assigned Task #${taskId}!`,
     embeds: [wsEmbed],
-    components: [row],
+    components: buildButtonRows(wsButtons),
   });
 
   await db.update(claims).set({ workspaceMessageId: sentMsg.id }).where(eq(claims.id, claim.id));
@@ -1539,6 +1547,126 @@ export async function handleClaimRejectModal(interaction: ModalSubmitInteraction
     content:
       `❌ Task #${taskId} rejected. The slot is back in #tasks for someone else.\n` +
       `(You can't reclaim this specific task — pick a different one. Reason logged to mods.)`,
+  });
+}
+
+/**
+ * "Comment Removed" button handler — worker reports the comment/post was removed
+ * (or target post unavailable). Expires the claim, closes the task permanently
+ * (`status = 'closed'`) so it NEVER returns to the #tasks pool, logs to
+ * #rejected-tasks, and disables workspace buttons.
+ */
+export async function handleClaimCommentRemoved(interaction: ButtonInteraction, claimId: number) {
+  await interaction.deferReply({ flags: 64 });
+  const discordId = interaction.user.id;
+
+  const txResult = await db.transaction(async (tx: any) => {
+    const r = await tx.execute(
+      sql`UPDATE claims
+            SET status = 'expired'
+          WHERE id = ${claimId}
+            AND status = 'claimed'
+            AND discord_id = ${discordId}
+        RETURNING task_id, workspace_message_id`,
+    );
+    if (r.rowCount === 0) return null;
+    const tId = parseInt((r.rows[0] as any).task_id);
+    const wsId = (r.rows[0] as any).workspace_message_id as string | null;
+
+    // Close the task permanently so it does NOT come back to the pool again.
+    await tx.execute(
+      sql`UPDATE tasks
+             SET status = 'closed',
+                 slots_filled = GREATEST(0, slots_filled - 1)
+           WHERE id = ${tId}`,
+    );
+
+    await tx.execute(
+      sql`INSERT INTO task_claim_blocks (task_id, discord_id, reason)
+          VALUES (${tId}, ${discordId}, 'comment_removed_by_user')
+          ON CONFLICT (task_id, discord_id) DO NOTHING`,
+    );
+
+    return { taskId: tId, workspaceMessageId: wsId };
+  });
+
+  if (!txResult) {
+    return interaction.editReply({ content: "❌ This claim is no longer active." });
+  }
+
+  const { taskId, workspaceMessageId } = txResult;
+  invalidateClaim(claimId);
+  invalidateTask(taskId);
+
+  try {
+    const [tRow] = await db.select({ campaignId: tasks.campaignId }).from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (tRow?.campaignId) void refreshCampaignSummary(tRow.campaignId);
+  } catch { /* swallow */ }
+
+  try {
+    const guild = interaction.guild;
+    if (guild) {
+      const { tasksChannel, rejectedTasksChannel } = await setupGuild(guild);
+      const refreshedRows = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      const refreshed = refreshedRows[0];
+
+      // Mark the public #tasks card closed so nobody else can claim it.
+      if (refreshed?.channelMessageId) {
+        try {
+          const msg = await (tasksChannel as any).messages.fetch(refreshed.channelMessageId);
+          const cardEmbed2 = buildPublicTaskEmbed(refreshed);
+          const progressEmbed2 = refreshed.campaignId
+            ? await buildCampaignProgressEmbed(refreshed.campaignId)
+            : null;
+          await msg.edit({
+            embeds: progressEmbed2 ? [cardEmbed2, progressEmbed2] : [cardEmbed2],
+            components: [buildPublicButtons(refreshed.id, true)],
+          });
+        } catch (err) {
+          logger.debug({ err, taskId }, "Could not update public task card on comment_removed");
+        }
+      }
+
+      if (rejectedTasksChannel) {
+        await (rejectedTasksChannel as any).send({
+          embeds: [
+            makeEmbed(COLORS.DANGER)
+              .setTitle("🗑️ Task Closed — Comment Removed")
+              .addFields(
+                { name: "Worker", value: `<@${discordId}>`, inline: true },
+                { name: "Task", value: refreshed ? `#${refreshed.id} — ${refreshed.title}` : `#${taskId}`, inline: true },
+                { name: "Pool Status", value: "Closed (will not return to pool)", inline: true },
+              )
+              .setFooter({ text: `Claim #${claimId} · Reported by worker` })
+              .setTimestamp(),
+          ],
+        }).catch(() => {});
+      }
+
+      if (workspaceMessageId && interaction.channel && "messages" in interaction.channel) {
+        try {
+          const wsMsg = await (interaction.channel as any).messages.fetch(workspaceMessageId);
+          if (wsMsg) {
+            const disabledRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+              new ButtonBuilder()
+                .setCustomId(`noop:commentremoved:${claimId}`)
+                .setLabel("Comment Removed — Task Closed")
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(true),
+            );
+            await wsMsg.edit({ components: [disabledRow] });
+          }
+        } catch (err) {
+          logger.debug({ err, taskId, claimId }, "Could not disable workspace buttons on comment_removed");
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn({ err, taskId, claimId }, "handleClaimCommentRemoved post-processing failed (non-fatal)");
+  }
+
+  await interaction.editReply({
+    content: `🗑️ Marked as **Comment Removed**. Task #${taskId} has been closed and will not return to the pool.`,
   });
 }
 

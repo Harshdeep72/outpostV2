@@ -11,10 +11,11 @@ import { db, pool } from "@workspace/db";
 import { users, trustLogs } from "@workspace/db";
 import { setupGuild, invalidateSetupCache } from "../setup.js";
 import { upsertUser, getUserByDiscordId, tryCompleteReferral } from "../db.js";
-import { invalidateUser } from "../cache.js";
+import { invalidateUser, invalidateClaim, invalidateTask } from "../cache.js";
 import { makeEmbed, formatMoney, hasAdminRole, hasModRole } from "../util.js";
 import { COLORS, CHANNELS } from "../constants.js";
 import { logger } from "../../lib/logger.js";
+import { logSubmissionEvent } from "../../lib/sheetsLogger.js";
 import { checkSubmissionNow } from "../redditLivenessChecker.js";
 import { runWeeklyPayouts } from "./weeklyPayouts.js";
 import { notifyReferralCompletion } from "./referral.js";
@@ -997,6 +998,212 @@ export async function handleApproveSubmission(interaction: ChatInputCommandInter
           ].filter(Boolean).join("\n")
         )
         .setFooter({ text: `Approved by ${adminTag} • ${new Date().toUTCString()}` }),
+    ],
+  });
+}
+
+export async function handleRejectSubmission(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ flags: 64 });
+
+  const guild = interaction.guild!;
+  const actingMember = await guild.members.fetch(interaction.user.id);
+  if (!hasModRole(actingMember, guild) && !hasAdminRole(actingMember, guild)) {
+    return interaction.editReply({
+      embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ Only Mods and Admins can use `/rejectsubmission`.")],
+    });
+  }
+
+  const submissionId = interaction.options.getInteger("id", true);
+  const customReason = interaction.options.getString("reason")?.trim();
+
+  const rows = await db.execute<{
+    id: string;
+    task_id: string;
+    task_title: string | null;
+    user_id: string;
+    discord_id: string;
+    reward: string;
+    live_status: string;
+    review_status: string;
+    review_reason: string | null;
+    moved_to_available: number;
+    claim_id: string | null;
+    log_message_id: string | null;
+  }>(
+    sql`SELECT s.id::text            AS id,
+               s.task_id::text       AS task_id,
+               t.title               AS task_title,
+               s.user_id::text       AS user_id,
+               s.discord_id          AS discord_id,
+               s.reward::text        AS reward,
+               s.live_status         AS live_status,
+               s.review_status       AS review_status,
+               s.review_reason       AS review_reason,
+               s.moved_to_available  AS moved_to_available,
+               s.claim_id::text      AS claim_id,
+               s.log_message_id      AS log_message_id
+        FROM submissions s
+        LEFT JOIN tasks t ON t.id = s.task_id
+        WHERE s.id = ${submissionId}
+        LIMIT 1`
+  );
+
+  const row = rows.rows[0];
+  if (!row) {
+    return interaction.editReply({
+      embeds: [makeEmbed(COLORS.DANGER).setDescription(`❌ Submission #${submissionId} not found.`)],
+    });
+  }
+
+  if (row.review_status === "rejected" || row.review_status === "flagged") {
+    return interaction.editReply({
+      embeds: [
+        makeEmbed(COLORS.WARNING).setDescription(
+          `⚠️ Submission #${submissionId} is already **${row.review_status}**.`
+        ),
+      ],
+    });
+  }
+
+  const reward = parseFloat(row.reward);
+  const wasCredited = row.review_status === "accepted" || Number(row.moved_to_available) === 1;
+  const adminTag = interaction.user.tag;
+  const reasonText = customReason || `Rejected by ${adminTag} (manual override)`;
+
+  if (wasCredited) {
+    await db.execute(
+      sql`UPDATE users
+          SET balance_available = GREATEST(0, balance_available - ${reward}::numeric),
+              total_earned      = GREATEST(0, total_earned      - ${reward}::numeric),
+              trust_score       = GREATEST(0, trust_score       - 3)
+          WHERE discord_id = ${row.discord_id}`
+    );
+  } else {
+    await db.execute(
+      sql`UPDATE users
+          SET trust_score = GREATEST(0, trust_score - 3)
+          WHERE discord_id = ${row.discord_id}`
+    );
+  }
+
+  await db.execute(
+    sql`UPDATE submissions
+        SET review_status       = 'rejected',
+            reviewer_discord_id = ${interaction.user.id},
+            review_reason       = ${reasonText},
+            reviewed_at         = NOW()
+        WHERE id = ${submissionId}`
+  );
+
+  if (row.claim_id) {
+    const cId = parseInt(row.claim_id);
+    await db.execute(sql`UPDATE claims SET status = 'rejected' WHERE id = ${cId}`).catch(() => {});
+    invalidateClaim(cId);
+  }
+  invalidateTask(parseInt(row.task_id));
+  invalidateUser(row.discord_id);
+
+  await db.execute(
+    sql`INSERT INTO trust_logs (discord_id, delta, reason, related_submission_id, created_at)
+        VALUES (${row.discord_id}, -3,
+                ${`Manual rejection by ${adminTag}: ${wasCredited ? `-${formatMoney(reward)} deducted, ` : ""}trust -3 (submission #${submissionId}) — ${reasonText}`},
+                ${submissionId}, now())`
+  ).catch(() => {});
+
+  logSubmissionEvent(submissionId, "rejected");
+
+  // Update workspace claim card if present
+  if (row.claim_id) {
+    const claimIdStr = row.claim_id;
+    (async () => {
+      try {
+        const cRow = await db.execute<{ workspace_message_id: string | null }>(
+          sql`SELECT workspace_message_id FROM claims WHERE id = ${parseInt(claimIdStr)} LIMIT 1`
+        );
+        const wsMsgId = cRow.rows[0]?.workspace_message_id;
+        const uRow = await db.execute<{ workspace_channel_id: string | null }>(
+          sql`SELECT workspace_channel_id FROM users WHERE discord_id = ${row.discord_id} LIMIT 1`
+        );
+        const wsChanId = uRow.rows[0]?.workspace_channel_id;
+        if (wsMsgId && wsChanId) {
+          const ch = await guild.channels.fetch(wsChanId).catch(() => null);
+          if (ch && "messages" in ch) {
+            const original = await (ch as any).messages.fetch(wsMsgId).catch(() => null);
+            if (original) {
+              const rejectEmbed = makeEmbed(COLORS.DANGER)
+                .setTitle(`❌ Task #${row.task_id} — Rejected`)
+                .setDescription(
+                  `Your submission **#${submissionId}** for **${row.task_title ?? `Task #${row.task_id}`}** was rejected.\n\n` +
+                  `**Reason:** ${reasonText}` +
+                  (wasCredited ? `\n**Adjustment:** -${formatMoney(reward)} deducted from available balance.` : "")
+                );
+              await original.edit({ embeds: [rejectEmbed], components: [] }).catch(() => {});
+            }
+          }
+        }
+      } catch (err) {
+        logger.warn({ err, subId: submissionId }, "handleRejectSubmission: could not update workspace card");
+      }
+    })();
+  }
+
+  // Log to #task-logs
+  try {
+    const { taskLogsChannel } = await setupGuild(guild);
+    await (taskLogsChannel as TextChannel).send({
+      embeds: [
+        makeEmbed(COLORS.DANGER)
+          .setTitle(`❌ Submission #${submissionId} — Rejected (Staff Override)`)
+          .addFields(
+            { name: "Worker", value: `<@${row.discord_id}>`, inline: true },
+            { name: "Task", value: `#${row.task_id}${row.task_title ? ` — ${row.task_title}` : ""}`, inline: true },
+            { name: "Previous Status", value: row.review_status, inline: true },
+            { name: "Balance Deducted", value: wasCredited ? formatMoney(reward) : "$0.00 (not yet credited)", inline: true },
+            { name: "Reason", value: reasonText, inline: false },
+          )
+          .setFooter({ text: `Rejected by ${adminTag}` })
+          .setTimestamp(),
+      ],
+    }).catch(() => {});
+  } catch { /* non-fatal */ }
+
+  // Best-effort DM to the user
+  try {
+    const member = await guild.members.fetch(row.discord_id);
+    await member.send({
+      embeds: [
+        makeEmbed(COLORS.DANGER)
+          .setTitle(`❌ Submission #${submissionId} Rejected`)
+          .setDescription(
+            [
+              `Your submission **#${submissionId}** for **${row.task_title ?? `Task #${row.task_id}`}** was rejected by staff.`,
+              "",
+              `**Reason:** ${reasonText}`,
+              wasCredited ? `**Balance Adjustment:** -${formatMoney(reward)} deducted from your available balance.` : null,
+            ].filter(Boolean).join("\n")
+          ),
+      ],
+    });
+  } catch {
+    logger.warn({ discordId: row.discord_id }, "handleRejectSubmission: could not DM user");
+  }
+
+  return interaction.editReply({
+    embeds: [
+      makeEmbed(COLORS.SUCCESS)
+        .setTitle(`❌ Submission #${submissionId} — Rejected`)
+        .setDescription(
+          [
+            `Rejected <@${row.discord_id}>'s submission **#${submissionId}**.`,
+            `Previous status: **${row.review_status}**`,
+            wasCredited
+              ? `Deducted **${formatMoney(reward)}** from available balance & total earned (clamped at $0.00 if already withdrawn).`
+              : `No balance deduction needed (reward had not been credited yet).`,
+            `Trust score: **-3**.`,
+            `**Reason:** ${reasonText}`,
+          ].join("\n")
+        )
+        .setFooter({ text: `Rejected by ${adminTag} • ${new Date().toUTCString()}` }),
     ],
   });
 }

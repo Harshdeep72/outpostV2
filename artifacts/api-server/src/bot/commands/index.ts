@@ -491,6 +491,23 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
         .setMinValue(1)
     );
 
+  const rejectsubmission = new SlashCommandBuilder()
+    .setName("rejectsubmission")
+    .setDescription("Reject a submission even if already accepted by the bot (mod/admin only)")
+    .setDefaultMemberPermissions(0x20)
+    .addIntegerOption((o) =>
+      o.setName("id")
+        .setDescription("Submission ID to reject (e.g. 1284)")
+        .setRequired(true)
+        .setMinValue(1)
+    )
+    .addStringOption((o) =>
+      o.setName("reason")
+        .setDescription("Reason for rejecting the submission")
+        .setRequired(false)
+        .setMaxLength(500)
+    );
+
   const reopenslot = new SlashCommandBuilder()
     .setName("reopenslot")
     .setDescription("Reopen a task slot held by a rejected submission, making it claimable again (mod/admin only)")
@@ -753,7 +770,7 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
     profile, massdm, sendstats, notifywalletmigration, taskhistory, payouthistory, adminpayouthistory,
     canceltask, cancelcampaign, campaignstatus, assigntask, joinerguide, verifyuser, unlinkreddit,
     ping, stats, health, testurl, addbalance, removebalance,
-    checksubmission, submission, approvesubmission, reopenslot, mystatus, myhold, drops, processholds, earlypayout, forcepayout, requeue,
+    checksubmission, submission, approvesubmission, rejectsubmission, reopenslot, mystatus, myhold, drops, processholds, earlypayout, forcepayout, requeue,
     mypayment, paymentmethod,
     adminsetupi, adminsetgcash, adminsetwallet, adminsetpaypal, verifiedlist,
     flair, sendflairpicker,

@@ -1013,10 +1013,18 @@ export async function handleRejectSubmission(interaction: ChatInputCommandIntera
     });
   }
 
-  const submissionId = interaction.options.getInteger("id", true);
+  const submissionIdOpt = interaction.options.getInteger("id");
+  const taskIdOpt = interaction.options.getInteger("task_id");
+  const targetUserOpt = interaction.options.getUser("user");
   const customReason = interaction.options.getString("reason")?.trim();
 
-  const rows = await db.execute<{
+  if (!submissionIdOpt && !taskIdOpt) {
+    return interaction.editReply({
+      embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ Provide either `id` (Submission ID) or `task_id` (Task ID).")],
+    });
+  }
+
+  type SubRow = {
     id: string;
     task_id: string;
     task_title: string | null;
@@ -1029,31 +1037,85 @@ export async function handleRejectSubmission(interaction: ChatInputCommandIntera
     moved_to_available: number;
     claim_id: string | null;
     log_message_id: string | null;
-  }>(
-    sql`SELECT s.id::text            AS id,
-               s.task_id::text       AS task_id,
-               t.title               AS task_title,
-               s.user_id::text       AS user_id,
-               s.discord_id          AS discord_id,
-               s.reward::text        AS reward,
-               s.live_status         AS live_status,
-               s.review_status       AS review_status,
-               s.review_reason       AS review_reason,
-               s.moved_to_available  AS moved_to_available,
-               s.claim_id::text      AS claim_id,
-               s.log_message_id      AS log_message_id
-        FROM submissions s
-        LEFT JOIN tasks t ON t.id = s.task_id
-        WHERE s.id = ${submissionId}
-        LIMIT 1`
-  );
+  };
 
-  const row = rows.rows[0];
+  let row: SubRow | undefined;
+
+  if (submissionIdOpt) {
+    const rows = await db.execute<SubRow>(
+      sql`SELECT s.id::text            AS id,
+                 s.task_id::text       AS task_id,
+                 t.title               AS task_title,
+                 s.user_id::text       AS user_id,
+                 s.discord_id          AS discord_id,
+                 s.reward::text        AS reward,
+                 s.live_status         AS live_status,
+                 s.review_status       AS review_status,
+                 s.review_reason       AS review_reason,
+                 s.moved_to_available  AS moved_to_available,
+                 s.claim_id::text      AS claim_id,
+                 s.log_message_id      AS log_message_id
+          FROM submissions s
+          LEFT JOIN tasks t ON t.id = s.task_id
+          WHERE s.id = ${submissionIdOpt}
+          LIMIT 1`
+    );
+    row = rows.rows[0];
+    if (!row) {
+      return interaction.editReply({
+        embeds: [makeEmbed(COLORS.DANGER).setDescription(`❌ Submission #${submissionIdOpt} not found.`)],
+      });
+    }
+  } else if (taskIdOpt) {
+    const rows = await db.execute<SubRow>(
+      sql`SELECT s.id::text            AS id,
+                 s.task_id::text       AS task_id,
+                 t.title               AS task_title,
+                 s.user_id::text       AS user_id,
+                 s.discord_id          AS discord_id,
+                 s.reward::text        AS reward,
+                 s.live_status         AS live_status,
+                 s.review_status       AS review_status,
+                 s.review_reason       AS review_reason,
+                 s.moved_to_available  AS moved_to_available,
+                 s.claim_id::text      AS claim_id,
+                 s.log_message_id      AS log_message_id
+          FROM submissions s
+          LEFT JOIN tasks t ON t.id = s.task_id
+          WHERE s.task_id = ${taskIdOpt}
+            ${targetUserOpt ? sql`AND s.discord_id = ${targetUserOpt.id}` : sql``}
+          ORDER BY s.id DESC`
+    );
+    if (rows.rows.length === 0) {
+      return interaction.editReply({
+        embeds: [makeEmbed(COLORS.DANGER).setDescription(`❌ No submission found for Task #${taskIdOpt}${targetUserOpt ? ` by <@${targetUserOpt.id}>` : ""}.`)],
+      });
+    }
+    const activeRows = rows.rows.filter((r) => r.review_status !== "rejected" && r.review_status !== "flagged");
+    if (activeRows.length === 0) {
+      return interaction.editReply({
+        embeds: [makeEmbed(COLORS.WARNING).setDescription(`⚠️ All submissions for Task #${taskIdOpt} are already rejected/flagged.`)],
+      });
+    }
+    if (activeRows.length > 1) {
+      const list = activeRows.map((r) => `• **Submission #${r.id}** — <@${r.discord_id}> (\`${r.review_status}\`)`).join("\n");
+      return interaction.editReply({
+        embeds: [
+          makeEmbed(COLORS.WARNING).setDescription(
+            `⚠️ Task #${taskIdOpt} has **${activeRows.length}** non-rejected submissions. Specify \`id:\` or \`user:\`:\n\n${list}`
+          ),
+        ],
+      });
+    }
+    row = activeRows[0];
+  }
+
   if (!row) {
     return interaction.editReply({
-      embeds: [makeEmbed(COLORS.DANGER).setDescription(`❌ Submission #${submissionId} not found.`)],
+      embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ Submission not found.")],
     });
   }
+  const submissionId = parseInt(row.id);
 
   if (row.review_status === "rejected" || row.review_status === "flagged") {
     return interaction.editReply({

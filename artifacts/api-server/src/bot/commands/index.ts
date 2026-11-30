@@ -493,13 +493,24 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
 
   const rejectsubmission = new SlashCommandBuilder()
     .setName("rejectsubmission")
-    .setDescription("Reject a submission even if already accepted by the bot (mod/admin only)")
+    .setDescription("Reject a submission by Submission ID or Task ID, even if accepted by the bot (mod/admin only)")
     .setDefaultMemberPermissions(0x20)
     .addIntegerOption((o) =>
       o.setName("id")
         .setDescription("Submission ID to reject (e.g. 1284)")
-        .setRequired(true)
+        .setRequired(false)
         .setMinValue(1)
+    )
+    .addIntegerOption((o) =>
+      o.setName("task_id")
+        .setDescription("Task ID to reject the submission for (e.g. 790)")
+        .setRequired(false)
+        .setMinValue(1)
+    )
+    .addUserOption((o) =>
+      o.setName("user")
+        .setDescription("Optional worker (needed if the task has multiple submissions)")
+        .setRequired(false)
     )
     .addStringOption((o) =>
       o.setName("reason")

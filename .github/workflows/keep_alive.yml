@@ -12,6 +12,6 @@ jobs:
       - name: Ping Service
         run: |
           echo "Pinging Outpost Bot..."
-          curl -fsSL -m 15 "https://outpost-bot-pxke.onrender.com/api/health" || echo "Outpost pinged."
+          curl -fsSL -m 15 "https://outpost-api-l9bm.onrender.com/api/health" || echo "Outpost pinged."
           echo "Pinging Onboarding Bot..."
           curl -fsSL -m 15 "https://reddit-microtasks-bot.onrender.com" || echo "Onboarding pinged."

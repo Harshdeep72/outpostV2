@@ -251,4 +251,20 @@ export async function startBot() {
       delay = Math.min(delay * 2, 5 * 60 * 1000);
     }
   }
+
+  // Watchdog: if the Discord Gateway disconnects and stays unready for >2m,
+  // exit so Render restarts the process cleanly instead of serving HTTP as a zombie.
+  let unreadyTicks = 0;
+  setInterval(() => {
+    if (client.isReady() && client.ws.status !== 5) {
+      unreadyTicks = 0;
+      return;
+    }
+    unreadyTicks++;
+    logger.warn({ unreadyTicks, ready: client.isReady(), wsStatus: client.ws.status }, "Discord gateway watchdog: client unready");
+    if (unreadyTicks >= 3) {
+      logger.error("Discord gateway watchdog: unready for 3 minutes — exiting for clean restart");
+      process.exit(1);
+    }
+  }, 60_000).unref();
 }

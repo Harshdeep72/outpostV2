@@ -71,10 +71,15 @@ router.get("/submission-stats", async (_req: any, res: any) => {
     res.status(500).json({ error: err.message });
   }
 });
-router.get("/version", (_req: any, res: any) => {
+router.get("/version", async (_req: any, res: any) => {
+  const { getDiscordClient } = await import("../bot/discord-client.js");
+  const client = getDiscordClient();
   res.json({
     version: "2.1.0-referral-v2",
     uptimeSeconds: Math.floor(process.uptime()),
+    botReady: client?.isReady() ?? false,
+    wsStatus: client?.ws?.status ?? null,
+    wsPingMs: client?.ws?.ping ?? null,
     rewards: {
       referrer: "0.30",
       referred: "0.20",

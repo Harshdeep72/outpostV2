@@ -70,7 +70,7 @@ function startRenderKeepAlive(): void {
   const PING_INTERVAL = 4 * 60 * 1000; // 4 minutes (Render sleeps at 15m)
   const targets = [
     "https://reddit-microtasks-bot.onrender.com/",
-    "https://outpost-bot-pxke.onrender.com/api/health",
+    "https://outpost-api-l9bm.onrender.com/api/health",
   ];
   setInterval(async () => {
     for (const url of targets) {

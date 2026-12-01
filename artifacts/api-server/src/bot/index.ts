@@ -84,10 +84,29 @@ export async function startBot() {
     }
   });
 
-  client.on("error", (err) => logger.error({ err }, "Discord client error"));
-  client.on("warn", (msg) => logger.warn({ msg }, "Discord client warn"));
-  client.on("shardError", (err, shardId) => logger.error({ err, shardId }, "Shard error"));
-  client.on("shardDisconnect", (ev, id) => logger.warn({ ev, id }, "Shard disconnected"));
+  const { setBootStage, pushBotDebug } = await import("../routes/health.js");
+  client.on("debug", (msg) => {
+    pushBotDebug(msg);
+    if (!client.isReady()) {
+      logger.info({ msg }, "Discord debug (pre-ready)");
+    }
+  });
+  client.on("error", (err) => {
+    pushBotDebug(`ERROR: ${err?.message ?? err}`);
+    logger.error({ err }, "Discord client error");
+  });
+  client.on("warn", (msg) => {
+    pushBotDebug(`WARN: ${msg}`);
+    logger.warn({ msg }, "Discord client warn");
+  });
+  client.on("shardError", (err, shardId) => {
+    pushBotDebug(`SHARD_ERR(${shardId}): ${err?.message ?? err}`);
+    logger.error({ err, shardId }, "Shard error");
+  });
+  client.on("shardDisconnect", (ev, id) => {
+    pushBotDebug(`SHARD_DISC(${id}): code=${ev?.code}`);
+    logger.warn({ ev, id }, "Shard disconnected");
+  });
   client.on("shardReconnecting", (id) => logger.info({ id }, "Shard reconnecting"));
   client.on("shardResume", (id, replayed) => logger.info({ id, replayed }, "Shard resumed"));
   client.on("guildMemberAdd", (member) => handleGuildMemberAdd(member));
@@ -243,17 +262,23 @@ export async function startBot() {
   registerInteractionHandler(client);
 
   let delay = 5000;
-  const { setBootStage } = await import("../routes/health.js");
   while (true) {
     try {
       setBootStage("logging_in");
-      await client.login(token);
+      logger.info({ tokenLength: token?.length ?? 0 }, "Attempting Discord client.login()");
+      await Promise.race([
+        client.login(token),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Discord client.login() timed out after 45s")), 45_000)
+        ),
+      ]);
       setBootStage("logged_in", null);
       break;
     } catch (err: any) {
       const msg = err?.message ?? String(err);
       setBootStage("login_failed_retrying", msg);
       logger.error({ err, delay }, "Discord login failed — retrying");
+      await client.destroy().catch(() => {});
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 5 * 60 * 1000);
     }

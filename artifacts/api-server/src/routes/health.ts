@@ -73,9 +73,17 @@ router.get("/submission-stats", async (_req: any, res: any) => {
 });
 let bootStage = "init";
 let lastBotError: string | null = null;
+const botDebugTail: string[] = [];
+
 export function setBootStage(stage: string, err?: string | null) {
   bootStage = stage;
   if (err !== undefined) lastBotError = err;
+}
+
+export function pushBotDebug(msg: string) {
+  const safe = msg.replace(/Bot\s+[A-Za-z0-9._-]+/g, "Bot [REDACTED]").slice(0, 220);
+  botDebugTail.push(`${new Date().toISOString().slice(11, 19)} ${safe}`);
+  if (botDebugTail.length > 15) botDebugTail.shift();
 }
 
 router.get("/version", async (_req: any, res: any) => {
@@ -86,6 +94,7 @@ router.get("/version", async (_req: any, res: any) => {
     uptimeSeconds: Math.floor(process.uptime()),
     bootStage,
     lastBotError,
+    botDebugTail,
     botReady: client?.isReady() ?? false,
     wsStatus: client?.ws?.status ?? null,
     wsPingMs: client?.ws?.ping ?? null,

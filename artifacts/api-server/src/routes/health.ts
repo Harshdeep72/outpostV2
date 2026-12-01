@@ -71,12 +71,21 @@ router.get("/submission-stats", async (_req: any, res: any) => {
     res.status(500).json({ error: err.message });
   }
 });
+let bootStage = "init";
+let lastBotError: string | null = null;
+export function setBootStage(stage: string, err?: string | null) {
+  bootStage = stage;
+  if (err !== undefined) lastBotError = err;
+}
+
 router.get("/version", async (_req: any, res: any) => {
   const { getDiscordClient } = await import("../bot/discord-client.js");
   const client = getDiscordClient();
   res.json({
     version: "2.1.0-referral-v2",
     uptimeSeconds: Math.floor(process.uptime()),
+    bootStage,
+    lastBotError,
     botReady: client?.isReady() ?? false,
     wsStatus: client?.ws?.status ?? null,
     wsPingMs: client?.ws?.ping ?? null,

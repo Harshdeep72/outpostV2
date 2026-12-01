@@ -4,6 +4,7 @@ import { startBot } from "./bot/index.js";
 import { pool } from "@workspace/db";
 import { bootstrapSchema } from "./lib/bootstrapSchema.js";
 import { initRedditCookieManager } from "./bot/redditCookieManager.js";
+import { setBootStage } from "./routes/health.js";
 
 const REQUIRED_ENV = [
   "DISCORD_BOT_TOKEN",
@@ -94,11 +95,14 @@ app.listen(port, async (err?: Error) => {
   startRenderKeepAlive();
   initRedditCookieManager();
 
+  setBootStage("probing_db");
   await probeDatabase();
+  setBootStage("bootstrapping_schema");
   try {
     await bootstrapSchema();
   } catch (err) {
     logger.error({ err }, "Schema bootstrap failed — bot may not function until DB is fixed");
   }
+  setBootStage("starting_bot");
   await startBot();
 });

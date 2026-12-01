@@ -110,6 +110,8 @@ export async function startBot() {
   client.on("messageCreate", (message) => handleAutoModMessage(message));
 
   client.once("ready", async () => {
+    const { setBootStage: markReady } = await import("../routes/health.js");
+    markReady("ready", null);
     logger.info({ tag: client.user?.tag, proxies: getProxyCount() }, "Discord bot ready (v2 Flash Edition)");
 
     const presences = [
@@ -241,11 +243,16 @@ export async function startBot() {
   registerInteractionHandler(client);
 
   let delay = 5000;
+  const { setBootStage } = await import("../routes/health.js");
   while (true) {
     try {
+      setBootStage("logging_in");
       await client.login(token);
+      setBootStage("logged_in", null);
       break;
-    } catch (err) {
+    } catch (err: any) {
+      const msg = err?.message ?? String(err);
+      setBootStage("login_failed_retrying", msg);
       logger.error({ err, delay }, "Discord login failed — retrying");
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 5 * 60 * 1000);

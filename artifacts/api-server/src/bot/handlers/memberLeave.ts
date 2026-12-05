@@ -71,21 +71,6 @@ export async function handleGuildMemberRemove(member: GuildMember | PartialGuild
       logger.debug({ err, discordId }, "Could not load submission stats for leaving member");
     }
 
-    // Determine active payout methods
-    const wallets = (user?.cryptoWallets as Record<string, unknown>) ?? {};
-    const usdtWallet = wallets["USDT"] as { address?: string } | string | undefined;
-    const usdtAddress = (typeof usdtWallet === "string" ? usdtWallet : usdtWallet?.address)?.trim() || "";
-    const gcash = user?.gcashNumber?.trim() || "";
-    const upi = user?.upiId?.trim() || "";
-    const paypal = user?.paypalEmail?.trim() || "";
-
-    const payoutMethods: string[] = [];
-    if (upi) payoutMethods.push(`UPI: \`${upi}\``);
-    if (gcash) payoutMethods.push(`GCash: \`${gcash}\``);
-    if (paypal) payoutMethods.push(`PayPal: \`${paypal}\``);
-    if (usdtAddress) payoutMethods.push(`USDT: \`${usdtAddress.slice(0, 8)}...${usdtAddress.slice(-6)}\``);
-    const payoutStr = payoutMethods.length > 0 ? payoutMethods.join(" · ") : "*(None set)*";
-
     const embed = makeEmbed(isVerified ? COLORS.PRIMARY : COLORS.MUTED)
       .setTitle(`🪦 Member Left: ${displayName}`)
       .setDescription(
@@ -136,14 +121,6 @@ export async function handleGuildMemberRemove(member: GuildMember | PartialGuild
           inline: false,
         },
       );
-
-      if (payoutMethods.length > 0) {
-        embed.addFields({
-          name: "💳 Payout Destination",
-          value: payoutStr,
-          inline: false,
-        });
-      }
     } else if (user && (Number(user.balanceAvailable) > 0 || Number(user.totalEarned) > 0)) {
       embed.addFields({
         name: "💰 Wallet Balances",

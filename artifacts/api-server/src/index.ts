@@ -24,6 +24,10 @@ if (missing.length > 0) {
   }
 }
 
+if (!process.env.REDDIT_OSINT_URL || process.env.REDDIT_OSINT_URL.includes("harrry953489-redditapi.hf.space")) {
+  process.env.REDDIT_OSINT_URL = "https://redditapi-two.vercel.app";
+}
+
 const port = Number(process.env["PORT"] ?? 3000);
 if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${process.env["PORT"]}"`);

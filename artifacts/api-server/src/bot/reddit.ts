@@ -847,8 +847,10 @@ async function fetchViaPythonHtml(name: string): Promise<RedditFetchResult | nul
 
 async function fetchViaRedditOsint(name: string): Promise<RedditFetchResult | null> {
   try {
-    const osintUrl = process.env.REDDIT_OSINT_URL;
-    if (!osintUrl) return null;
+    const rawOsint = process.env.REDDIT_OSINT_URL;
+    const osintUrl = !rawOsint || rawOsint.includes("harrry953489-redditapi.hf.space")
+      ? "https://redditapi-two.vercel.app"
+      : rawOsint;
 
     const { fetch: undiciFetch } = await import("undici");
     const res = await undiciFetch(`${osintUrl}/api/external/check/user/${encodeURIComponent(name)}`, {

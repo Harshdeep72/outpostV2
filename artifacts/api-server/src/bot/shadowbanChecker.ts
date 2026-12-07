@@ -76,7 +76,10 @@ export async function checkRedditAccountHealth(
 
   let shouldTryPythonFallback = true;
   // 1. Primary Check: REDDIT_OSINT_URL
-  const osintUrl = process.env.REDDIT_OSINT_URL || "https://harrry953489-redditapi.hf.space";
+  const rawOsint = process.env.REDDIT_OSINT_URL;
+  const osintUrl = !rawOsint || rawOsint.includes("harrry953489-redditapi.hf.space")
+    ? "https://redditapi-two.vercel.app"
+    : rawOsint;
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);

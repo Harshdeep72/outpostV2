@@ -262,23 +262,51 @@ export async function startBot() {
   registerInteractionHandler(client);
 
   let delay = 5000;
+  let consecutiveFailures = 0;
   while (true) {
     try {
       setBootStage("logging_in");
+      // Pre-flight probe to detect Cloudflare 429 / Render shared-IP blocks immediately
+      try {
+        const probe = await fetch("https://discord.com/api/v10/gateway/bot", {
+          headers: { Authorization: `Bot ${token}` },
+          signal: AbortSignal.timeout(8_000),
+        });
+        const retryAfter = probe.headers.get("retry-after");
+        pushBotDebug(`GATEWAY_PROBE: HTTP ${probe.status}${retryAfter ? ` retry-after=${retryAfter}` : ""}`);
+        if (probe.status === 429) {
+          logger.warn({ status: probe.status, retryAfter }, "Discord gateway/bot rate-limited on this IP — trying proxy agent");
+          const { getProxiesRaw } = await import("./proxy.js");
+          const { ProxyAgent } = await import("undici");
+          const rawList = getProxiesRaw();
+          if (rawList.length > 0) {
+            client.rest.setAgent(new ProxyAgent(rawList[0]!) as any);
+            pushBotDebug("REST agent switched to proxy due to 429");
+          }
+        }
+      } catch (probeErr: any) {
+        pushBotDebug(`GATEWAY_PROBE_ERR: ${probeErr?.message ?? probeErr}`);
+      }
+
       logger.info({ tokenLength: token?.length ?? 0 }, "Attempting Discord client.login()");
       await Promise.race([
         client.login(token),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Discord client.login() timed out after 45s")), 45_000)
+          setTimeout(() => reject(new Error("Discord client.login() timed out after 30s")), 30_000)
         ),
       ]);
       setBootStage("logged_in", null);
       break;
     } catch (err: any) {
+      consecutiveFailures++;
       const msg = err?.message ?? String(err);
       setBootStage("login_failed_retrying", msg);
-      logger.error({ err, delay }, "Discord login failed — retrying");
+      logger.error({ err, delay, consecutiveFailures }, "Discord login failed — retrying");
       await client.destroy().catch(() => {});
+      if (consecutiveFailures >= 2) {
+        logger.error("Discord login failed twice — exiting so Render assigns a fresh container/IP");
+        process.exit(1);
+      }
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 5 * 60 * 1000);
     }

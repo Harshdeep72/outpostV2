@@ -839,14 +839,17 @@ export async function handleCancelCampaignButton(
 }
 
 export async function handleActiveClaimsCommand(interaction: ChatInputCommandInteraction) {
-  if (!hasModRole(interaction)) {
-    return interaction.reply({
+  await interaction.deferReply({ flags: 64 });
+  const guild = interaction.guild;
+  if (!guild) {
+    return interaction.editReply({ embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ This command can only be used in a server.")] });
+  }
+  const member = await guild.members.fetch(interaction.user.id);
+  if (!hasModRole(member, guild)) {
+    return interaction.editReply({
       embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ Only Mods and Admins can use `/activeclaims`.")],
-      flags: 64,
     });
   }
-
-  await interaction.deferReply({ flags: 64 });
 
   const campaignId = interaction.options.getInteger("campaign_id");
   const filterClause = campaignId ? sql`AND t.campaign_id = ${campaignId}` : sql``;

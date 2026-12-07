@@ -837,3 +837,87 @@ export async function handleCancelCampaignButton(
     components: [],
   });
 }
+
+export async function handleActiveClaimsCommand(interaction: ChatInputCommandInteraction) {
+  if (!hasModRole(interaction)) {
+    return interaction.reply({
+      embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ Only Mods and Admins can use `/activeclaims`.")],
+      flags: 64,
+    });
+  }
+
+  await interaction.deferReply({ flags: 64 });
+
+  const campaignId = interaction.options.getInteger("campaign_id");
+  const filterClause = campaignId ? sql`AND t.campaign_id = ${campaignId}` : sql``;
+
+  const rows = await db.execute<{
+    claim_id: number;
+    task_id: number;
+    discord_id: string;
+    claimed_at: string;
+    expires_at: string | null;
+    task_title: string;
+    campaign_id: number | null;
+    discord_username: string | null;
+    reddit_username: string | null;
+  }>(sql`
+    SELECT c.id AS claim_id,
+           c.task_id,
+           c.discord_id,
+           c.claimed_at,
+           c.expires_at,
+           t.title AS task_title,
+           t.campaign_id,
+           u.discord_username,
+           u.reddit_username
+      FROM claims c
+      JOIN tasks t ON t.id = c.task_id
+      LEFT JOIN users u ON u.discord_id = c.discord_id
+     WHERE c.status = 'claimed'
+       AND t.status = 'open'
+       ${filterClause}
+     ORDER BY c.expires_at ASC NULLS LAST, c.id ASC
+     LIMIT 40
+  `);
+
+  const list = rows.rows;
+  if (list.length === 0) {
+    return interaction.editReply({
+      embeds: [
+        makeEmbed(COLORS.SUCCESS)
+          .setTitle(campaignId ? `📋 Active Unsubmitted Claims — Campaign #${campaignId}` : "📋 Active Unsubmitted Claims")
+          .setDescription("✅ No active unsubmitted claims right now."),
+      ],
+    });
+  }
+
+  const lines = list.map((r) => {
+    const expUnix = r.expires_at ? Math.floor(new Date(r.expires_at).getTime() / 1000) : null;
+    const expStr = expUnix ? `<t:${expUnix}:R> (<t:${expUnix}:t>)` : "unknown";
+    const campStr = !campaignId && r.campaign_id ? ` · Camp #${r.campaign_id}` : "";
+    const redditStr = r.reddit_username ? ` / u/${r.reddit_username}` : "";
+    return `• **Task #${r.task_id}** (${r.task_title})${campStr} — <@${r.discord_id}> (\`${r.discord_username ?? "unknown"}\`${redditStr}) · Claim \`#${r.claim_id}\` · expires ${expStr}`;
+  });
+
+  // Guard Discord's 4096-char embed description limit
+  let desc = "";
+  let shown = 0;
+  for (const line of lines) {
+    if (desc.length + line.length + 2 > 3850) break;
+    desc += (desc ? "\n" : "") + line;
+    shown++;
+  }
+  if (shown < list.length) {
+    desc += `\n\n*…and ${list.length - shown} more (use \`campaign_id\` to narrow).*`;
+  }
+
+  return interaction.editReply({
+    embeds: [
+      makeEmbed(COLORS.PRIMARY)
+        .setTitle(campaignId ? `⏳ Active Unsubmitted Claims — Campaign #${campaignId} (${list.length})` : `⏳ Active Unsubmitted Claims (${list.length})`)
+        .setDescription(desc)
+        .setFooter({ text: "Only showing status = 'claimed' on open tasks" }),
+    ],
+  });
+}

@@ -347,6 +347,13 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
       o.setName("campaign_id").setDescription("Campaign ID (leave blank for latest active campaign)").setRequired(false).setMinValue(1)
     );
 
+  const activeclaims = new SlashCommandBuilder()
+    .setName("activeclaims")
+    .setDescription("List all users who claimed a task and haven't submitted yet (admin/mod only)")
+    .addIntegerOption((o) =>
+      o.setName("campaign_id").setDescription("Filter by Campaign ID (leave blank for all active claims)").setRequired(false).setMinValue(1)
+    );
+
   const assigntask = new SlashCommandBuilder()
     .setName("assigntask")
     .setDescription("Directly assign an unclaimed task to a specific user (admin/mod only)")
@@ -779,7 +786,7 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
     addmod, removemod, addadmin, flag, unflag,
     disableclaim, enableclaim, blockclaim, unblockclaim,
     profile, massdm, sendstats, notifywalletmigration, taskhistory, payouthistory, adminpayouthistory,
-    canceltask, cancelcampaign, campaignstatus, assigntask, joinerguide, verifyuser, unlinkreddit,
+    canceltask, cancelcampaign, campaignstatus, activeclaims, assigntask, joinerguide, verifyuser, unlinkreddit,
     ping, stats, health, testurl, addbalance, removebalance,
     checksubmission, submission, approvesubmission, rejectsubmission, reopenslot, mystatus, myhold, drops, processholds, earlypayout, forcepayout, requeue,
     mypayment, paymentmethod,

@@ -250,6 +250,11 @@ function checkPoolHealth(): void {
 }
 
 export function handleFailedProxy(proxyUrl: string, blockType: string): void {
+  // Never cooldown a rotating gateway endpoint (each request gets a fresh IP)
+  if (proxyUrl.includes("p.webshare.io") || proxyUrl.includes("-rotate")) {
+    return;
+  }
+
   const cooldownMinutes: Record<string, number> = {
     'rate_limit': 5,
     'cloudflare': 30,

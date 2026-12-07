@@ -266,54 +266,28 @@ export async function startBot() {
 
   let delay = 5000;
   let consecutiveFailures = 0;
+  const relayApi = "https://redditapi-two.vercel.app/api/discord-proxy";
+
+  // On Render, shared egress IPs get randomly 429'd by noisy neighbors mid-session
+  // (breaking 3s interaction modals/replies). Use our fast Vercel Discord REST
+  // relay whenever it's healthy, falling back to direct discord.com if needed.
+  try {
+    const relayProbe = await fetch(`${relayApi}/v10/gateway/bot`, {
+      headers: { Authorization: `Bot ${token}` },
+      signal: AbortSignal.timeout(8_000),
+    });
+    pushBotDebug(`RELAY_PROBE: HTTP ${relayProbe.status}`);
+    if (relayProbe.ok) {
+      (client.rest as any).options.api = relayApi;
+      pushBotDebug("REST base URL set to Vercel relay");
+    }
+  } catch (relayErr: any) {
+    pushBotDebug(`RELAY_PROBE_ERR: ${relayErr?.message ?? relayErr}`);
+  }
+
   while (true) {
     try {
       setBootStage("logging_in");
-      // Pre-flight probe to detect Cloudflare 429 / Render shared-IP blocks immediately
-      try {
-        const probe = await fetch("https://discord.com/api/v10/gateway/bot", {
-          headers: { Authorization: `Bot ${token}` },
-          signal: AbortSignal.timeout(8_000),
-        });
-        const retryAfter = probe.headers.get("retry-after");
-        pushBotDebug(`GATEWAY_PROBE: HTTP ${probe.status}${retryAfter ? ` retry-after=${retryAfter}` : ""}`);
-        if (probe.status === 429) {
-          logger.warn({ status: probe.status, retryAfter }, "Discord gateway/bot rate-limited on this IP — switching REST base URL to Vercel relay");
-          const relayApi = "https://redditapi-two.vercel.app/api/discord-proxy";
-          try {
-            const pRes = await fetch(`${relayApi}/v10/gateway/bot`, {
-              headers: { Authorization: `Bot ${token}` },
-              signal: AbortSignal.timeout(8_000),
-            });
-            pushBotDebug(`RELAY_GATEWAY_PROBE: HTTP ${pRes.status}`);
-            if (pRes.ok) {
-              (client.rest as any).options.api = relayApi;
-              pushBotDebug("REST base URL switched to Vercel relay due to 429");
-              const recoverTimer = setInterval(async () => {
-                try {
-                  const directCheck = await fetch("https://discord.com/api/v10/gateway/bot", {
-                    headers: { Authorization: `Bot ${token}` },
-                    signal: AbortSignal.timeout(5_000),
-                  });
-                  if (directCheck.ok) {
-                    (client.rest as any).options.api = "https://discord.com/api";
-                    logger.info("Discord direct REST 429 cleared — switched REST base URL back to discord.com");
-                    clearInterval(recoverTimer);
-                  }
-                } catch {
-                  // still blocked; keep using Vercel relay
-                }
-              }, 5 * 60 * 1000);
-              recoverTimer.unref();
-            }
-          } catch (pErr: any) {
-            pushBotDebug(`RELAY_GATEWAY_ERR: ${pErr?.message ?? pErr}`);
-          }
-        }
-      } catch (probeErr: any) {
-        pushBotDebug(`GATEWAY_PROBE_ERR: ${probeErr?.message ?? probeErr}`);
-      }
-
       logger.info({ tokenLength: token?.length ?? 0 }, "Attempting Discord client.login()");
       await Promise.race([
         client.login(token),

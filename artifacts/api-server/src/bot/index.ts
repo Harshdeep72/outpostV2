@@ -278,43 +278,36 @@ export async function startBot() {
         const retryAfter = probe.headers.get("retry-after");
         pushBotDebug(`GATEWAY_PROBE: HTTP ${probe.status}${retryAfter ? ` retry-after=${retryAfter}` : ""}`);
         if (probe.status === 429) {
-          logger.warn({ status: probe.status, retryAfter }, "Discord gateway/bot rate-limited on this IP — trying proxy agent");
-          const { ProxyAgent, fetch: undiciFetch } = await import("undici");
-          const rawList = getProxiesRaw();
-          if (rawList.length > 0) {
-            const agent = new ProxyAgent(rawList[0]!);
-            try {
-              const pRes = await undiciFetch("https://discord.com/api/v10/gateway/bot", {
-                dispatcher: agent,
-                headers: { Authorization: `Bot ${token}` },
-                signal: AbortSignal.timeout(8_000),
-              });
-              pushBotDebug(`PROXY_GATEWAY_PROBE: HTTP ${pRes.status}`);
-              if (pRes.ok) {
-                client.rest.setAgent(agent as any);
-                pushBotDebug("REST agent switched to proxy due to 429");
-                const recoverTimer = setInterval(async () => {
-                  try {
-                    const directCheck = await fetch("https://discord.com/api/v10/gateway/bot", {
-                      headers: { Authorization: `Bot ${token}` },
-                      signal: AbortSignal.timeout(5_000),
-                    });
-                    if (directCheck.ok) {
-                      client.rest.setAgent(null as any);
-                      logger.info("Discord direct REST 429 cleared — switched REST agent back to direct");
-                      clearInterval(recoverTimer);
-                    }
-                  } catch {
-                    // still blocked; keep using proxy
+          logger.warn({ status: probe.status, retryAfter }, "Discord gateway/bot rate-limited on this IP — switching REST base URL to Vercel relay");
+          const relayApi = "https://redditapi-two.vercel.app/api/discord-proxy";
+          try {
+            const pRes = await fetch(`${relayApi}/v10/gateway/bot`, {
+              headers: { Authorization: `Bot ${token}` },
+              signal: AbortSignal.timeout(8_000),
+            });
+            pushBotDebug(`RELAY_GATEWAY_PROBE: HTTP ${pRes.status}`);
+            if (pRes.ok) {
+              (client.rest as any).options.api = relayApi;
+              pushBotDebug("REST base URL switched to Vercel relay due to 429");
+              const recoverTimer = setInterval(async () => {
+                try {
+                  const directCheck = await fetch("https://discord.com/api/v10/gateway/bot", {
+                    headers: { Authorization: `Bot ${token}` },
+                    signal: AbortSignal.timeout(5_000),
+                  });
+                  if (directCheck.ok) {
+                    (client.rest as any).options.api = "https://discord.com/api";
+                    logger.info("Discord direct REST 429 cleared — switched REST base URL back to discord.com");
+                    clearInterval(recoverTimer);
                   }
-                }, 5 * 60 * 1000);
-                recoverTimer.unref();
-              }
-            } catch (pErr: any) {
-              pushBotDebug(`PROXY_GATEWAY_ERR: ${pErr?.message ?? pErr}`);
+                } catch {
+                  // still blocked; keep using Vercel relay
+                }
+              }, 5 * 60 * 1000);
+              recoverTimer.unref();
             }
-          } else {
-            pushBotDebug("No proxies loaded for 429 fallback");
+          } catch (pErr: any) {
+            pushBotDebug(`RELAY_GATEWAY_ERR: ${pErr?.message ?? pErr}`);
           }
         }
       } catch (probeErr: any) {

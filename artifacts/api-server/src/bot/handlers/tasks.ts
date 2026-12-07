@@ -1297,44 +1297,49 @@ export async function handleClaimSubmit(
   opts: { force?: boolean } = {}
 ) {
   // If not force-opened, check if the claim is too fresh (< 3 minutes) for Reddit tasks
+  // Guarded with a 1.5s timeout so showModal() never misses Discord's 3s interaction deadline.
   if (!opts.force) {
-    const claim = await getClaimByIdCached(claimId);
-    if (claim && claim.claimedAt) {
-      const task = await getTaskByIdCached(claim.taskId);
-      const isReddit = task && !isTwitterTask(task.type) && !isQuoraTask(task.type);
-      if (isReddit) {
+    const earlyCheck = await Promise.race([
+      (async () => {
+        const claim = await getClaimByIdCached(claimId);
+        if (!claim?.claimedAt) return null;
+        const task = await getTaskByIdCached(claim.taskId);
+        const isReddit = task && !isTwitterTask(task.type) && !isQuoraTask(task.type);
+        if (!isReddit) return null;
         const elapsedMs = Date.now() - new Date(claim.claimedAt).getTime();
-        const minMs = 3 * 60 * 1000; // 3 minutes threshold
-        if (elapsedMs < minMs) {
-          const minutesAgo = Math.max(1, Math.floor(elapsedMs / 60000));
-          const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-            new ButtonBuilder()
-              .setCustomId(`claim:submitforce:${claimId}`)
-              .setLabel("Yes, I Warmed Up (Submit Proof)")
-              .setStyle(ButtonStyle.Success),
-            new ButtonBuilder()
-              .setCustomId("claim:dismiss")
-              .setLabel("Wait & Browse More")
-              .setStyle(ButtonStyle.Secondary)
-          );
+        return elapsedMs < 3 * 60 * 1000 ? Math.max(1, Math.floor(elapsedMs / 60000)) : null;
+      })(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]).catch(() => null);
 
-          return interaction.reply({
-            embeds: [
-              makeEmbed(COLORS.WARNING)
-                .setTitle("⏱️ Early Submission Warning")
-                .setDescription(
-                  `You claimed this task **${minutesAgo} minute${minutesAgo === 1 ? "" : "s"} ago**.\n\n` +
-                  `**Did you warm up the post for 5–6 minutes?**\n` +
-                  `Reddit's spam detection algorithm flags and shadow-deletes comments posted immediately without natural browsing.\n\n` +
-                  `• If you already browsed and upvoted naturally, click **Yes, I Warmed Up** below.\n` +
-                  `• Otherwise, please spend 2–3 more minutes reading the thread before submitting!`
-                ),
-            ],
-            components: [row],
-            flags: 64, // ephemeral
-          });
-        }
-      }
+    if (earlyCheck !== null) {
+      const minutesAgo = earlyCheck;
+      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`claim:submitforce:${claimId}`)
+          .setLabel("Yes, I Warmed Up (Submit Proof)")
+          .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+          .setCustomId("claim:dismiss")
+          .setLabel("Wait & Browse More")
+          .setStyle(ButtonStyle.Secondary)
+      );
+
+      return interaction.reply({
+        embeds: [
+          makeEmbed(COLORS.WARNING)
+            .setTitle("⏱️ Early Submission Warning")
+            .setDescription(
+              `You claimed this task **${minutesAgo} minute${minutesAgo === 1 ? "" : "s"} ago**.\n\n` +
+              `**Did you warm up the post for 5–6 minutes?**\n` +
+              `Reddit's spam detection algorithm flags and shadow-deletes comments posted immediately without natural browsing.\n\n` +
+              `• If you already browsed and upvoted naturally, click **Yes, I Warmed Up** below.\n` +
+              `• Otherwise, please spend 2–3 more minutes reading the thread before submitting!`
+            ),
+        ],
+        components: [row],
+        flags: 64, // ephemeral
+      });
     }
   }
 

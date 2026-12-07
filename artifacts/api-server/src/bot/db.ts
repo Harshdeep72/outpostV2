@@ -176,6 +176,8 @@ export async function getClaimByIdCached(id: number): Promise<typeof claims.$inf
 
 export { invalidateTask, invalidateClaim };
 
+const referralRefreshCooldown = new Map<string, number>();
+
 export async function tryCompleteReferral(
   referredDiscordId: string,
   referredUserId: number
@@ -232,8 +234,12 @@ export async function tryCompleteReferral(
   }
 
   // If stored karma is below Tier 1 threshold, perform live check to refresh fresh karma from Reddit
+  // (throttled per username to once every 3 hours so low-karma accounts don't hammer Reddit/CPU)
   for (const c of candidates) {
-    if (c.karma < REFERRAL_TIER1_MIN_KARMA && c.username) {
+    const uKey = c.username?.toLowerCase();
+    const lastCheck = uKey ? referralRefreshCooldown.get(uKey) ?? 0 : 0;
+    if (c.karma < REFERRAL_TIER1_MIN_KARMA && uKey && Date.now() - lastCheck > 3 * 60 * 60 * 1000) {
+      referralRefreshCooldown.set(uKey, Date.now());
       try {
         const { fetchRedditProfile } = await import("./reddit.js");
         const fresh = await fetchRedditProfile(c.username);

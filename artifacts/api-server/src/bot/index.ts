@@ -129,6 +129,26 @@ export async function startBot() {
   client.on("messageCreate", (message) => handleAutoModMessage(message));
 
   client.once("ready", async () => {
+    // Only /gateway/bot is typically 429'd on Render's shared IP; switch REST
+    // back to direct immediately on ready so interactions/updates stay fast.
+    client.rest.setAgent(null as any);
+    client.rest.on("rateLimited", async (info) => {
+      if (info.timeToReset > 15_000 || info.global) {
+        try {
+          const { getProxiesRaw } = await import("./proxy.js");
+          const { ProxyAgent } = await import("undici");
+          const rawList = getProxiesRaw();
+          if (rawList.length > 0) {
+            client.rest.setAgent(new ProxyAgent(rawList[0]!) as any);
+            logger.warn({ timeToReset: info.timeToReset, route: info.route }, "Discord REST rate-limited >15s — temporarily using proxy");
+            setTimeout(() => {
+              client.rest.setAgent(null as any);
+              logger.info("Restored direct Discord REST agent after temporary rate-limit");
+            }, 5 * 60 * 1000).unref();
+          }
+        } catch {}
+      }
+    });
     const { setBootStage: markReady } = await import("../routes/health.js");
     markReady("ready", null);
     logger.info({ tag: client.user?.tag, proxies: getProxyCount() }, "Discord bot ready (v2 Flash Edition)");
@@ -293,24 +313,6 @@ export async function startBot() {
               if (pRes.ok) {
                 client.rest.setAgent(agent as any);
                 pushBotDebug("REST agent switched to proxy due to 429");
-                // Periodically probe direct Discord REST; switch back to fast direct
-                // connections as soon as Render's shared-IP 429 cooldown expires.
-                const recoverTimer = setInterval(async () => {
-                  try {
-                    const directCheck = await fetch("https://discord.com/api/v10/gateway/bot", {
-                      headers: { Authorization: `Bot ${token}` },
-                      signal: AbortSignal.timeout(5_000),
-                    });
-                    if (directCheck.ok) {
-                      client.rest.setAgent(null as any);
-                      logger.info("Discord direct REST 429 cleared — switched REST agent back to direct");
-                      clearInterval(recoverTimer);
-                    }
-                  } catch {
-                    // still blocked/timed out; keep using proxy
-                  }
-                }, 5 * 60 * 1000);
-                recoverTimer.unref();
               }
             } catch (pErr: any) {
               pushBotDebug(`PROXY_GATEWAY_ERR: ${pErr?.message ?? pErr}`);

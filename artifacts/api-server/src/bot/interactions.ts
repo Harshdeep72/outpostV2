@@ -25,7 +25,7 @@ import { handlePingCommand } from "./handlers/ping.js";
 import { handleStatsCommand } from "./handlers/stats.js";
 import { handleHealthCommand } from "./handlers/health.js";
 import { handleJoinerGuideCommand } from "./handlers/joinerGuide.js";
-import { handleCancelTaskCommand, handleCancelCampaignCommand, handleCancelCampaignButton, handleCampaignStatusCommand, handleActiveClaimsCommand } from "./handlers/canceltask.js";
+import { handleCancelTaskCommand, handleCancelCampaignCommand, handleCancelCampaignButton, handleCampaignStatusCommand, handleActiveClaimsCommand, handleUpdateKarmaCommand } from "./handlers/canceltask.js";
 import { handleTestUrlCommand } from "./handlers/testurl.js";
 import { handleFlairCommand, handleSendFlairPickerCommand, handleFlairSelect } from "./handlers/flair.js";
 import { handleCheckRedditCommand } from "./handlers/checkreddit.js";
@@ -73,6 +73,7 @@ export function registerInteractionHandler(client: Client) {
         if (name === "cancelcampaign") return await timed(name, () => handleCancelCampaignCommand(interaction));
         if (name === "campaignstatus") return await timed(name, () => handleCampaignStatusCommand(interaction));
         if (name === "activeclaims") return await timed(name, () => handleActiveClaimsCommand(interaction));
+        if (name === "updatekarma") return await timed(name, () => handleUpdateKarmaCommand(interaction));
         if (name === "assigntask") return await timed(name, () => handleAssignTaskCommand(interaction));
         if (name === "joinerguide") return await timed(name, () => handleJoinerGuideCommand(interaction));
         if (name === "referral") return await timed(name, () => handleReferralCommand(interaction));

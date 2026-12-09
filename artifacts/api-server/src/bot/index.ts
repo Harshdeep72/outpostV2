@@ -28,6 +28,7 @@ import { startProxyAutoReload, getProxyCount, setPoolDepletedCallback } from "./
 import { startServerStatsUpdater } from "./serverStats.js";
 import { startUnverifiedPruner } from "./unverifiedPruner.js";
 import { startSheetDropWatcher } from "./sheetWatcher.js";
+import { startKarmaSheetUpdater } from "./karmaSheetUpdater.js";
 import { startCacheSweeper } from "./cache.js";
 import { setDiscordClient } from "./discord-client.js";
 import { handleGuildMemberAdd } from "./handlers/joinerGuide.js";
@@ -201,6 +202,7 @@ export async function startBot() {
       startServerStatsUpdater(client);
       startUnverifiedPruner(client);
       startSheetDropWatcher(client);
+      startKarmaSheetUpdater();
 
       // Keep Hugging Face Reddit API Space awake so it never goes to sleep / suffers cold-start timeouts
       const osintUrl = process.env.REDDIT_OSINT_URL;

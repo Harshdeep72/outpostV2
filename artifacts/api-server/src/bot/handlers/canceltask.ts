@@ -924,3 +924,44 @@ export async function handleActiveClaimsCommand(interaction: ChatInputCommandInt
     ],
   });
 }
+
+export async function handleUpdateKarmaCommand(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ flags: 64 });
+  const guild = interaction.guild;
+  if (!guild) {
+    return interaction.editReply({ embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ This command can only be used in a server.")] });
+  }
+  const member = await guild.members.fetch(interaction.user.id);
+  if (!hasModRole(member, guild)) {
+    return interaction.editReply({
+      embeds: [makeEmbed(COLORS.DANGER).setDescription("❌ Only Mods and Admins can use `/updatekarma`.")],
+    });
+  }
+
+  const sheetId = interaction.options.getString("sheet_id")?.trim() || undefined;
+  const { runKarmaSheetUpdate } = await import("../karmaSheetUpdater.js");
+  const summary = await runKarmaSheetUpdate(sheetId);
+
+  if (!summary.ok) {
+    return interaction.editReply({
+      embeds: [makeEmbed(COLORS.DANGER).setTitle("❌ Karma Sheet Update Failed").setDescription(summary.error || "Unknown error")],
+    });
+  }
+
+  const lines = summary.tabs.map((t) => {
+    if (t.skippedReason) {
+      const hdrs = t.headers?.length ? ` (headers: \`${t.headers.join("`, `")}\`)` : "";
+      return `• **${t.tab}** — skipped: ${t.skippedReason}${hdrs}`;
+    }
+    return `• **${t.tab}** — **${t.updated}** updated${t.failed ? `, ${t.failed} failed` : ""}`;
+  });
+
+  const desc = lines.join("\n").slice(0, 3900) || "No tabs found.";
+  return interaction.editReply({
+    embeds: [
+      makeEmbed(COLORS.SUCCESS)
+        .setTitle(`✅ Karma Updated — ${summary.spreadsheetTitle}`)
+        .setDescription(`**Total Updated:** ${summary.totalUpdated} · **Failed:** ${summary.totalFailed} · **Tabs:** ${summary.tabsProcessed}\n\n${desc}`),
+    ],
+  });
+}

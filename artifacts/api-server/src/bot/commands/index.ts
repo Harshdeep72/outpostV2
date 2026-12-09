@@ -354,6 +354,13 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
       o.setName("campaign_id").setDescription("Filter by Campaign ID (leave blank for all active claims)").setRequired(false).setMinValue(1)
     );
 
+  const updatekarma = new SlashCommandBuilder()
+    .setName("updatekarma")
+    .setDescription("Sync Reddit karma across all tabs in the worker Google Sheet (admin/mod only)")
+    .addStringOption((o) =>
+      o.setName("sheet_id").setDescription("Optional Google Sheet ID override").setRequired(false)
+    );
+
   const assigntask = new SlashCommandBuilder()
     .setName("assigntask")
     .setDescription("Directly assign an unclaimed task to a specific user (admin/mod only)")
@@ -786,7 +793,7 @@ export function getCommandBuilders(): (SlashCommandBuilder | ContextMenuCommandB
     addmod, removemod, addadmin, flag, unflag,
     disableclaim, enableclaim, blockclaim, unblockclaim,
     profile, massdm, sendstats, notifywalletmigration, taskhistory, payouthistory, adminpayouthistory,
-    canceltask, cancelcampaign, campaignstatus, activeclaims, assigntask, joinerguide, verifyuser, unlinkreddit,
+    canceltask, cancelcampaign, campaignstatus, activeclaims, updatekarma, assigntask, joinerguide, verifyuser, unlinkreddit,
     ping, stats, health, testurl, addbalance, removebalance,
     checksubmission, submission, approvesubmission, rejectsubmission, reopenslot, mystatus, myhold, drops, processholds, earlypayout, forcepayout, requeue,
     mypayment, paymentmethod,

@@ -4,7 +4,7 @@ import { logger } from "../lib/logger.js";
 
 const DEFAULT_KARMA_SHEET_ID = "1zIC1yK_xc8jXqZt5r0Ys8VDjT1Y4Sp_hduQ0Fo8ILYs";
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours
-const BATCH_SIZE = 25;
+const BATCH_SIZE = 5; // Small batches so Vercel serverless finishes in ~1-3s without timing out
 
 let started = false;
 let running = false;

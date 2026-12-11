@@ -433,24 +433,55 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 | `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |
 | `KARMA_SYNC_INTERVAL_HOURS` | Scheduler interval (default 6) |
 
-### The Reddit session must be authenticated for speed
-`REDDIT_SESSION_COOKIE` currently holds an **expired** `reddit_session`. Reddit
-still renders public profile pages for that cookie, so karma keeps resolving —
-the service just counts as an anonymous client, and anonymous is what Reddit
-limits to a trickle from a datacenter IP.
-
-Check it without guessing:
+### Sessions come from a pool, not from one cookie
+The service never depends on a single `reddit_session`. It rotates a **pool of
+verified sessions**, one per request, from `cookies_pool.json.gz`:
 
 ```bash
-curl -s https://reddit-karma-api.onrender.com/health | jq '{session_authenticated,session_detail}'
-# {"session_authenticated":false,"session_detail":"cookie present but the session is anonymous — it expired"}
+curl -s https://reddit-karma-api.onrender.com/health \
+  | jq '{pool_size,pool_live,pool_benched,session_authenticated}'
+# {"pool_size":1605,"pool_live":1605,"pool_benched":0,"session_authenticated":true}
 ```
 
-`/api/v1/me` is the test: a live session returns a `name`, an expired one
-returns only feature flags. The run summary carries the same fact as
-`sessionWarning`, and `/health` reports it. To fix it, copy a fresh
-`reddit_session` cookie out of a logged-in browser session into
-`REDDIT_SESSION_COOKIE` on **both** Render services.
+A live session is not a nicety, it is the whole difference:
+
+| | `/user/<name>/about.json` | what you get |
+|---|---|---|
+| live session | **200** | `total_karma`, `link_karma`, `comment_karma`, `created_utc`, `is_suspended` |
+| expired / anonymous | **403** | a 190 KB block page |
+
+One JSON per account replaces the HTML scrape, and rotating the session per
+request means a 1 300-account sweep no longer shares one rate-limit bucket.
+
+Building the pool from a cookie export:
+
+```bash
+python3 tools/build_cookie_pool.py \
+  --src /path/to/Reddit_XXX/Cookies \
+  --out cookies_pool.json.gz \
+  --concurrency 6 \
+  --push https://reddit-karma-api.onrender.com --key "$KARMA_API_KEY"
+```
+
+Each exported cookie is probed against its **own** `about.json`; only sessions
+Reddit answers 200 for are kept, and the probe also verifies the cookie really
+belongs to the username in the filename. `--push` installs the result on the
+running service through `POST /api/external/admin/set-cookie-pool` — no
+redeploy. Without `--push` the pool is baked into the image at build time.
+
+A 6 152-file export yields ~1 605 live sessions (~26%). Dead ones are dropped at
+build time, so they never cost a request at runtime. At runtime a cookie that
+gets a 429 is benched for `COOKIE_POOL_COOLDOWN_SECS` (900) and retired after
+`COOKIE_POOL_MAX_STRIKES` (3); a 401/403 retires it immediately. Requests are
+spread `COOKIE_POOL_GAP_MS` (60 ms) apart because the *cookies* are separate
+buckets but the egress IP is not.
+
+Measured: **1 367 accounts in 185 s** — 891 active with live karma, 458 banned,
+17 deleted, 8 unreachable, zero fallbacks to the legacy chain.
+
+`REDDIT_SESSION_COOKIE` is still read, and still used when the pool is empty or
+the admin re-enables the HTML path, but it is no longer what makes this work. If
+`pool_live` ever hits 0, rebuild the pool — do not go hunting for one cookie.
 
 ### The pace is learned, not configured
 Reddit's anonymous allowance cannot be stated in advance — it depends on the IP's
@@ -462,8 +493,10 @@ that survives one retry stops the batch; the sheet rows stay untouched and the
 next run picks them up.
 
 ### Built for Reddit's session limit
-Reddit throttles the *session*, not the IP: the service gets ~200 profile loads
-and then everything is 429 for minutes. One 1 300-account burst therefore always
+Reddit throttles per session *and* per egress IP: one session gets ~200 profile
+loads and then everything is 429 for minutes, and a datacenter IP has its own
+ceiling no matter how many cookies you rotate. The pool fixes the first; the 60 ms
+pace and the learned gap cover the second. One 1 300-account burst therefore always
 ended with half the workbook unresolved. So:
 
 - the karma service paces page loads (`PROFILE_MIN_GAP_MS`, default 1 500 ms,

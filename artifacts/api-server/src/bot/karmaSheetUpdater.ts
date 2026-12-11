@@ -488,13 +488,15 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
               put(m.postKarma, rowNum, snap.postKarma);
               put(m.commentKarma, rowNum, snap.commentKarma);
               if (snap.ageDays > 0) put(m.accountAge, rowNum, snap.ageDays);
-              put(m.status, rowNum, "active");
+              // Status is the operator's own field in this workbook: "Scrolling",
+              // "Paid Comments", "Warmup"… A sync that writes "active" over it
+              // destroys their tracker, so a healthy account changes nothing
+              // here — only banned/deleted below are worth overwriting.
               base.updated++;
             } else {
               // Archive/RSS path: age is solid, karma is not. Never write a
-              // guessed karma value over a real one.
+              // guessed karma value over a real one, and leave status alone.
               if (snap.ageDays > 0) put(m.accountAge, rowNum, snap.ageDays);
-              put(m.status, rowNum, "karma unverified");
               base.failed++;
             }
             put(m.updated, rowNum, nowStr);

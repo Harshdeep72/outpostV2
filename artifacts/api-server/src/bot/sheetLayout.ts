@@ -56,21 +56,46 @@ function cellText(v: unknown): string {
   return String(v).trim();
 }
 
-/** `u/name`, `/u/name`, `https://reddit.com/user/name`, plain `name` → `name`. */
-export function extractUsername(raw: unknown): string | null {
-  let s = cellText(raw);
+/**
+ * Extract a Reddit username from a sheet cell.
+ *
+ * The workbook is typed by hand, so real cells look like `name`, `u/name`,
+ * `/u/name`, `https://reddit.com/user/name`, `(Key-Duck-5513)`,
+ * `Opposite-Try-491. 9` and `/BakerInfamous6110(90`. The rule: take the leading
+ * 3-20 char name, then accept trailing junk only when it contains no letters —
+ * which rejects `Paid Posts`, `u/A , u/B` and `Female, tech, 35` while keeping
+ * the operator's own typos. Pure digits are rejected (dates, counts, ids).
+ */
+export function extractUsername(raw: unknown, strict = false): string | null {
+  let s = cellText(raw).replace(/\s+/g, " ");
   if (!s) return null;
 
   const urlMatch = s.match(/reddit\.com\/user\/([A-Za-z0-9_-]{3,20})/i);
   if (urlMatch) return urlMatch[1]!;
 
   s = s.replace(/^https?:\/\//i, "");
-  s = s.replace(/^(www\.|old\.|new\.|m\.)reddit\.com\//i, "");
-  s = s.replace(/^\/?(?:u|user)\//i, "");
-  s = s.replace(/^@/, "");
-  s = s.replace(/[/?#].*$/, "").trim();
+  s = s.replace(/^(?:www\.|old\.|new\.|m\.)reddit\.com\/?/i, "");
+  s = s.replace(/^[^A-Za-z0-9]+/, "");
+  s = s.replace(/^(?:u|user)\/(?=[A-Za-z0-9_-])/i, "");
 
-  if (/^[A-Za-z0-9_-]{3,20}$/.test(s)) return s;
+  const m = s.match(/^([A-Za-z0-9_-]{3,20})/);
+  if (!m) return null;
+  const name = m[1]!;
+  if (/^\d+$/.test(name)) return null;
+  const rest = s.slice(name.length);
+  if (rest.length === 0) return name;
+
+  // Trailing characters are only junk if they carry no letters — that keeps
+  // the operator's own typos (`Opposite-Try-491. 9`) while rejecting prose
+  // (`Paid Posts`, `Female, tech, 35`).
+  if (!/[A-Za-z]/.test(rest)) return name;
+  if (strict) return null;
+
+  // Lenient mode (used only once the username column has been chosen): allow a
+  // short inline tag, e.g. `Turbulent-Jeweler305 (RUBY14)`, `Ok-Captain6599 r32`.
+  const tail = rest.replace(/[^A-Za-z0-9]/g, "");
+  const letters = (tail.match(/[A-Za-z]/g) ?? []).length;
+  if (tail.length > 0 && tail.length <= 8 && letters <= 4) return name;
   return null;
 }
 
@@ -182,6 +207,14 @@ function findNumericCol(
     return filled > 0 && numeric / filled >= 0.5;
   };
 
+  const isFilled = (idx: number): boolean => {
+    const to = Math.min(rows.length, dataStart + 60);
+    for (let r = dataStart; r < to; r++) {
+      if (cellText(rows[r]?.[idx])) return true;
+    }
+    return false;
+  };
+
   for (const m of matchers) {
     for (let c = 0; c < lower.length; c++) {
       if (lower[c] === m && !exclude.some((ex) => lower[c]!.includes(ex)) && tryCol(c)) return c;
@@ -192,29 +225,64 @@ function findNumericCol(
       if (lower[c]!.includes(m) && !exclude.some((ex) => lower[c]!.includes(ex)) && tryCol(c)) return c;
     }
   }
+
+  // Nothing numeric yet. A column whose header matches exactly and which is
+  // still empty is the normal state of a karma column on a new worker tab
+  // (e.g. "Karma" with no values) — that is where the first sync should land.
+  for (const m of matchers) {
+    for (let c = 0; c < lower.length; c++) {
+      if (lower[c] === m && !exclude.some((ex) => lower[c]!.includes(ex)) && !isFilled(c)) return c;
+    }
+  }
   return -1;
 }
 
-function pickUsernameColumn(rows: unknown[][], dataStart: number, width: number): number {
-  let best = -1;
-  let bestRatio = 0;
+const USERNAME_HEADER_HINTS = ["reddit", "user", "account", "profile", "acc"];
+
+/**
+ * Pick the column that actually holds Reddit usernames.
+ *
+ * Parse ratio alone is not enough: a Status column of `banned` parses as a
+ * "username", and a worker-name column parses perfectly but repeats the same
+ * few values. Usernames are unique per row, so uniqueness is the separator.
+ */
+function pickUsernameColumn(rows: unknown[][], dataStart: number, width: number, labels: string[]): number {
+  interface Cand { idx: number; score: number; parseRatio: number; uniqueRatio: number; hint: boolean; filled: number }
+  const dataRows = Math.max(0, rows.length - dataStart);
+  const candidates: Cand[] = [];
+
   for (let c = 0; c < width; c++) {
     let filled = 0;
     let parsed = 0;
+    const seen = new Set<string>();
     for (let r = dataStart; r < rows.length; r++) {
       const raw = rows[r]?.[c];
       if (!cellText(raw)) continue;
       filled++;
-      if (extractUsername(raw)) parsed++;
+      const u = extractUsername(raw, true);
+      if (u) {
+        parsed++;
+        seen.add(u.toLowerCase());
+      }
     }
-    if (filled < 1) continue;
-    const ratio = parsed / filled;
-    if (ratio > bestRatio + 1e-9 || (Math.abs(ratio - bestRatio) < 1e-9 && best === -1)) {
-      bestRatio = ratio;
-      best = c;
-    }
+    if (filled < 3) continue;
+    const parseRatio = parsed / filled;
+    const uniqueRatio = parsed > 0 ? seen.size / parsed : 0;
+    const label = (labels[c] ?? "").toLowerCase();
+    const hint = USERNAME_HEADER_HINTS.some((h) => label.includes(h));
+    const score = parseRatio * 0.55 + uniqueRatio * 0.35 + (hint ? 0.1 : 0);
+    candidates.push({ idx: c, score, parseRatio, uniqueRatio, hint, filled });
   }
-  return bestRatio >= 0.4 ? best : -1;
+
+  if (candidates.length === 0) return -1;
+
+  // A small tab (fewer than 10 data rows) must prove itself with a header:
+  // otherwise summary tables ("Farmer | Total accounts | ...") look valid.
+  const pool = dataRows < 10 ? candidates.filter((c) => c.hint) : candidates;
+  const viable = pool.filter((c) => c.parseRatio >= 0.5 && c.uniqueRatio >= 0.35);
+  if (viable.length === 0) return -1;
+  viable.sort((a, b) => b.score - a.score);
+  return viable[0]!.idx;
 }
 
 /**
@@ -226,17 +294,27 @@ export function mapColumns(header: DetectedHeader, rows: unknown[][]): ColumnMap
   const width = header.merged.length;
   const labels = header.merged;
 
-  const username = pickUsernameColumn(rows, header.dataStart, width);
+  const dataStart = header.dataStart;
+  const username = pickUsernameColumn(rows, dataStart, width, labels);
   if (username === -1) return null;
 
-  const dataStart = header.dataStart;
-  const totalKarma = findNumericCol(labels, rows, dataStart, ["total karma", "karma total", "total"], ["post", "link", "comment"]);
-  const postKarma = findNumericCol(labels, rows, dataStart, ["post karma", "link karma", "post", "link"], ["comment", "total"]);
-  const commentKarma = findNumericCol(labels, rows, dataStart, ["comment karma", "comment"], ["post", "link", "total"]);
-  const bareKarma = findNumericCol(labels, rows, dataStart, ["karma"], ["post", "link", "comment", "total", "age"]);
+  // Never treat a capacity/warmup/persona column as karma just because it has
+  // the word "post", "comment" or "total" in its header.
+  const notKarma = [
+    "capacity", "warmup", "start", "date", "persona", "note", "status",
+    "cook", "tag", "subreddit", "link", "url", "profile", "account",
+  ];
+  const totalKarma = findNumericCol(labels, rows, dataStart, ["total karma", "karma total"], notKarma);
+  const postKarma = findNumericCol(labels, rows, dataStart, ["post karma", "link karma"], notKarma);
+  const commentKarma = findNumericCol(labels, rows, dataStart, ["comment karma"], notKarma);
+  const bareKarma = findNumericCol(labels, rows, dataStart, ["karma"], [...notKarma, "post", "link", "comment"]);
   const resolvedTotal = totalKarma !== -1 ? totalKarma : bareKarma;
 
-  const accountAge = findNumericCol(labels, rows, dataStart, ["account age", "age days", "age", "days"], ["karma", "page"]);
+  const accountAge = findNumericCol(
+    labels, rows, dataStart,
+    ["account age", "age days", "age", "days"],
+    ["karma", "page", "creation"],
+  );
   const status = findCol(labels, ["status", "state", "standing"], ["karma", "date"]);
   const updated = findCol(labels, ["updated", "last checked", "last updated", "synced"], []);
 

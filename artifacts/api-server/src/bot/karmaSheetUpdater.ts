@@ -195,6 +195,88 @@ async function withSheets<T>(fn: (api: sheets_v4.Sheets) => Promise<T>): Promise
   }
 }
 
+
+/**
+ * The workbook speaks its own vocabulary for the Status column.
+ *
+ * "Banned accounts" carries a dropdown whose options are the operator's status
+ * chips — Scrolling, Normal comments, Normal Posts, Paid Comments, Paid Posts,
+ * Banned. Writing `banned` in lower case is a different value to Google: it
+ * does not match the chip, so it does not filter, does not colour, and looks
+ * like a typo next to a hand-marked row. So the labels are read out of the
+ * workbook itself, once per run, and every status we write is taken from there
+ * by case-insensitive match — if the operator renames a chip, we follow.
+ */
+async function readStatusVocabulary(
+  api: sheets_v4.Sheets,
+  sheetId: string,
+  probes: Array<{ tab: string; a1: string }>,
+): Promise<Map<string, string>> {
+  const vocabulary = new Map<string, string>();
+  if (probes.length === 0) return vocabulary;
+  try {
+    const resp = await api.spreadsheets.get({
+      spreadsheetId: sheetId,
+      ranges: probes.map((p) => `${p.tab}!${p.a1}`),
+      includeGridData: true,
+      // dataValidation lives on the cell, next to its value.
+      fields: "sheets(data(rowData(values(dataValidation))))",
+    });
+    for (const sheet of resp.data.sheets ?? []) {
+      for (const grid of sheet.data ?? []) {
+        for (const row of grid.rowData ?? []) {
+          for (const cell of row.values ?? []) {
+            const options = cell.dataValidation?.condition?.values ?? [];
+            for (const option of options) {
+              const label = (option.userEnteredValue ?? "").trim();
+              if (label) vocabulary.set(label.toLowerCase(), label);
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    // A workbook without dropdowns is fine — the defaults below still apply.
+    logger.debug({ err }, "Karma sync: could not read the status vocabulary");
+  }
+  return vocabulary;
+}
+
+/** 0-based column index → spreadsheet letters (0 → A, 26 → AA). */
+function columnLetter(index: number): string {
+  let n = index + 1;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+/**
+ * A status cell spelled differently to the operator's own chip.
+ *
+ * Older runs wrote `banned`; a hand-typed `BANNED` is the same mistake. Both
+ * mean the same row, but only the exact label matches the dropdown, so they are
+ * rewritten to it. Anything not in the vocabulary — "Scrolling", "Paid Posts",
+ * a note someone left — is left exactly as it was.
+ */
+function canonicalStatus(vocabulary: Map<string, string>, current: unknown): string | null {
+  if (typeof current !== "string") return null;
+  const trimmed = current.trim();
+  if (!trimmed) return null;
+  const label = vocabulary.get(trimmed.toLowerCase());
+  return label && label !== trimmed ? label : null;
+}
+
+/** The operator's exact label for a status, or a sane default when there is none. */
+function statusLabel(vocabulary: Map<string, string>, kind: "banned" | "deleted"): string {
+  const fromSheet = vocabulary.get(kind);
+  if (fromSheet) return fromSheet;
+  return kind === "banned" ? "Banned" : "Deleted";
+}
+
 async function readTab(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<unknown[][]> {
   const range = `'${title.replace(/'/g, "''")}'!A1:ZZ`;
   const res = await api.spreadsheets.values.get({
@@ -517,6 +599,28 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
 
       // ── Fan results back out to every row ────────────────────────────────
       current.phase = "writing";
+
+      // The Status column is the operator's dropdown vocabulary. Read it once,
+      // from whichever tabs carry the rule, so every label written this run is
+      // spelled exactly the way their chips are.
+      const statusVocabulary = await readStatusVocabulary(
+        api,
+        sheetId,
+        work
+          .filter((w) => w.mapping && w.mapping.status >= 0)
+          .map((w) => ({
+            tab: w.tab.title,
+            a1: `${columnLetter(w.mapping!.status)}1:${columnLetter(w.mapping!.status)}${Math.max(2, w.rows.length)}`,
+          })),
+      );
+      // The dropdown lives on a ledger tab ("Banned accounts") rather than the
+      // worker tabs, so widen the probe when the per-tab rules came back empty.
+      if (statusVocabulary.size === 0) {
+        const ledger = await readStatusVocabulary(api, sheetId, [
+          { tab: "Banned accounts", a1: "A1:J400" },
+        ]);
+        for (const [k, v] of ledger) statusVocabulary.set(k, v);
+      }
       const nowStr = new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC";
       const pending: PendingWrite[] = [];
       const tabResults: TabUpdateResult[] = [];
@@ -563,6 +667,9 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           const display = extractUsername(w.rows[r]?.[m.username]);
           if (!display) continue;
           base.accounts++;
+          // Spell an existing status the way the operator's chip is spelled.
+          const canonical = canonicalStatus(statusVocabulary, w.rows[r]?.[m.status]);
+          if (canonical) put(m.status, r + 1, canonical);
           const outcome = results.get(display.toLowerCase());
           if (!outcome) continue;
           const rowNum = r + 1;
@@ -587,11 +694,11 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
             }
             put(m.updated, rowNum, nowStr);
           } else if (outcome.kind === "banned") {
-            put(m.status, rowNum, "banned");
+            put(m.status, rowNum, statusLabel(statusVocabulary, "banned"));
             put(m.updated, rowNum, nowStr);
             base.banned++;
           } else if (outcome.kind === "deleted") {
-            put(m.status, rowNum, "deleted");
+            put(m.status, rowNum, statusLabel(statusVocabulary, "deleted"));
             put(m.updated, rowNum, nowStr);
             base.deleted++;
           } else {

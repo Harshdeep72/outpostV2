@@ -34,7 +34,7 @@ import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
 import { getGoogleOAuthClient } from "../lib/googleOAuth.js";
 import { logger } from "../lib/logger.js";
-import { lastProviderError, resolveKarma, syncProxiesToKarmaApi, warmUpKarmaApi } from "./redditKarmaResolver.js";
+import { lastProviderError, lastSessionWarning, resolveKarma, syncProxiesToKarmaApi, warmUpKarmaApi } from "./redditKarmaResolver.js";
 import { getProxies } from "../lib/settings.js";
 import {
   detectHeader,
@@ -101,6 +101,9 @@ export interface KarmaSheetRunSummary {
   /** Why the karma service's proxy pool is broken, when it is (e.g. the plan
    *  is out of bandwidth). Explains a run where every account is unreachable. */
   providerError?: string | null;
+  /** Set when the Reddit session cookie is anonymous: karma still resolves,
+   *  just slowly. Renewing the cookie is the fix. */
+  sessionWarning?: string | null;
   /** Cold-start / wake-up time for the karma service, ms. */
   apiWarmupMs: number;
   apiWarmupOk: boolean;
@@ -642,6 +645,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         totalFailed: tabResults.reduce((n, t) => n + t.failed, 0),
         totalUnreachable: tabResults.reduce((n, t) => n + t.unreachable, 0),
         providerError: lastProviderError,
+        sessionWarning: lastSessionWarning,
         totalBanned: tabResults.reduce((n, t) => n + t.banned, 0),
         totalDeleted: tabResults.reduce((n, t) => n + t.deleted, 0),
         uniqueAccounts: stats.unique,

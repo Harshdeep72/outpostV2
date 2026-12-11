@@ -129,6 +129,11 @@ function osintHeaders(): Record<string, string> {
  *  account came back unreachable, and it is what an operator needs to see. */
 export let lastProviderError: string | null = null;
 
+/** Last session-level warning from the karma service. A stale Reddit cookie
+ *  still serves karma, but as an anonymous client — which is why a run may
+ *  crawl. Renewing the cookie is the fix, and the operator should hear it. */
+export let lastSessionWarning: string | null = null;
+
 async function postBatch(base: string, usernames: string[], timeoutMs: number): Promise<OsintBatchResponse | null> {
   const { fetch: undiciFetch } = await import("undici");
   try {
@@ -154,6 +159,16 @@ async function postBatch(base: string, usernames: string[], timeoutMs: number): 
         { base },
         "Karma resolver: Reddit is rate-limiting the session — this run stops here, the next one continues the sweep",
       );
+    }
+    if ((body as any)?.session_authenticated === false) {
+      const detail = String((body as any)?.session_detail ?? "the Reddit session is anonymous");
+      const message = `The Reddit session cookie is not authenticated (${detail}). Karma still resolves, but Reddit limits an anonymous client to a trickle. Paste a fresh cookie from a logged-in browser into REDDIT_SESSION_COOKIE.`;
+      if (message !== lastSessionWarning) {
+        logger.warn({ base, detail }, "Karma resolver: the Reddit session cookie has expired");
+      }
+      lastSessionWarning = message;
+    } else if ((body as any)?.session_authenticated === true) {
+      lastSessionWarning = null;
     }
     const provider = typeof body?.provider_error === "string" ? body.provider_error.trim() : "";
     if (provider) {

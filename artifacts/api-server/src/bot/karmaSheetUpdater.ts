@@ -76,6 +76,8 @@ export interface TabUpdateResult {
   written: number;
   /** Cells left alone because they hold the operator's own formula. */
   formulasKept: number;
+  /** Cells left alone because this tab's dropdown has no such chip. */
+  statusSkipped: number;
   skippedReason?: string;
   headers?: string[];
   mapping?: TabColumnMap;
@@ -94,6 +96,8 @@ export interface KarmaSheetRunSummary {
   totalDeleted: number;
   /** Formula cells left alone — the Age column, mostly. */
   totalFormulasKept: number;
+  /** Status cells left alone — the tab's dropdown has no such chip. */
+  totalStatusSkipped: number;
   uniqueAccounts: number;
   /** Where this run's slice started in the account list, and how many it took. */
   sliceFrom?: number;
@@ -249,6 +253,44 @@ async function readStatusVocabulary(
     logger.debug({ err }, "Karma sync: could not read the status vocabulary");
   }
   return vocabulary;
+}
+
+/**
+ * Per-tab status options, straight out of the Table.
+ *
+ * The worker tabs are Google *Tables*, and a Table keeps its dropdown in
+ * `tables[].columnProperties[].dataValidationRule` — not in the cell's
+ * `dataValidation`, which is empty there. Reading only the classic rule is how
+ * `Banned` ends up as plain bold text with a dropdown arrow next to it: the
+ * value is right, the column never heard of it, so it does not chip and does
+ * not filter. Read the options per tab and a tab that has not been taught a
+ * label simply does not get it written.
+ */
+async function readTabStatusOptions(
+  api: sheets_v4.Sheets,
+  sheetId: string,
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  const resp = await api.spreadsheets.get({
+    spreadsheetId: sheetId,
+    fields: "sheets(properties(title),tables)",
+  });
+  for (const sheet of resp.data.sheets ?? []) {
+    const title = sheet.properties?.title ?? "";
+    const labels: string[] = [];
+    const tables = (sheet as { tables?: sheets_v4.Schema$Table[] }).tables ?? [];
+    for (const table of tables) {
+      for (const col of table.columnProperties ?? []) {
+        if ((col.columnName ?? "").trim().toLowerCase() !== "status") continue;
+        for (const option of col.dataValidationRule?.condition?.values ?? []) {
+          const label = (option.userEnteredValue ?? "").trim();
+          if (label) labels.push(label);
+        }
+      }
+    }
+    if (labels.length > 0) out.set(title, labels);
+  }
+  return out;
 }
 
 /** 0-based column index → spreadsheet letters (0 → A, 26 → AA). */
@@ -527,7 +569,8 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
       error: "Karma sheet sync is already running.",
       spreadsheetId: spreadsheetId || DEFAULT_KARMA_SHEET_ID,
       tabsProcessed: 0, totalUpdated: 0, totalFailed: 0, totalUnreachable: 0,
-      totalBanned: 0, totalDeleted: 0, totalFormulasKept: 0, uniqueAccounts: 0,
+      totalBanned: 0, totalDeleted: 0, totalFormulasKept: 0, totalStatusSkipped: 0,
+      uniqueAccounts: 0,
       resolvedFromRemote: 0, resolvedFromChain: 0,
       karmaApiUrl: process.env.KARMA_OSINT_URL || "unset", apiWarmupMs: 0, apiWarmupOk: false,
       durationMs: 0, startedAt, finishedAt: new Date().toISOString(),
@@ -686,6 +729,11 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         ]);
         for (const [k, v] of ledger) statusVocabulary.set(k, v);
       }
+      // Table dropdowns are per tab; classic cell rules are the fallback.
+      const tabStatusOptions = await readTabStatusOptions(api, sheetId).catch((err) => {
+        logger.debug({ err }, "Karma sync: could not read Table dropdowns");
+        return new Map<string, string[]>();
+      });
       const nowStr = new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC";
       const pending: PendingWrite[] = [];
       const tabResults: TabUpdateResult[] = [];
@@ -703,6 +751,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           deleted: 0,
           written: 0,
           formulasKept: 0,
+          statusSkipped: 0,
           headers: w.header?.merged.filter((h) => h !== ""),
           mapping: w.mapping ? { ...w.mapping } : undefined,
         };
@@ -720,6 +769,25 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         }
 
         const m = w.mapping;
+        // This tab's own chip list, when it has one. A label outside it is not
+        // written: an invalid value is exactly the plain-text row we are here
+        // to stop creating.
+        const tabOptions = tabStatusOptions.get(w.tab.title);
+        const tabVocabulary = tabOptions
+          ? new Map(tabOptions.map((l) => [l.toLowerCase(), l]))
+          : statusVocabulary;
+        const statusFor = (kind: "banned" | "deleted"): string | null => {
+          const label = statusLabel(tabVocabulary, kind);
+          if (tabOptions && !tabOptions.some((o) => o.toLowerCase() === label.toLowerCase())) {
+            base.statusSkipped++;
+            logger.warn(
+              { tab: w.tab.title, label },
+              "Karma sync: tab's Status dropdown has no such chip — leaving the cell alone",
+            );
+            return null;
+          }
+          return label;
+        };
         // col → row → value overrides
         const colChanges = new Map<number, Map<number, unknown>>();
         const put = (col: number, rowNum: number, value: unknown) => {
@@ -739,7 +807,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           if (!display) continue;
           base.accounts++;
           // Spell an existing status the way the operator's chip is spelled.
-          const canonical = canonicalStatus(statusVocabulary, w.rows[r]?.[m.status]);
+          const canonical = canonicalStatus(tabVocabulary, w.rows[r]?.[m.status]);
           if (canonical) put(m.status, r + 1, canonical);
           const outcome = results.get(display.toLowerCase());
           if (!outcome) continue;
@@ -765,11 +833,13 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
             }
             put(m.updated, rowNum, nowStr);
           } else if (outcome.kind === "banned") {
-            put(m.status, rowNum, statusLabel(statusVocabulary, "banned"));
+            const bannedLabel = statusFor("banned");
+            if (bannedLabel) put(m.status, rowNum, bannedLabel);
             put(m.updated, rowNum, nowStr);
             base.banned++;
           } else if (outcome.kind === "deleted") {
-            put(m.status, rowNum, statusLabel(statusVocabulary, "deleted"));
+            const deletedLabel = statusFor("deleted");
+            if (deletedLabel) put(m.status, rowNum, deletedLabel);
             put(m.updated, rowNum, nowStr);
             base.deleted++;
           } else {
@@ -841,6 +911,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         totalBanned: tabResults.reduce((n, t) => n + t.banned, 0),
         totalDeleted: tabResults.reduce((n, t) => n + t.deleted, 0),
         totalFormulasKept: tabResults.reduce((n, t) => n + t.formulasKept, 0),
+        totalStatusSkipped: tabResults.reduce((n, t) => n + t.statusSkipped, 0),
         uniqueAccounts: stats.unique,
         sliceFrom: cursor,
         sliceSize: slice.length,
@@ -896,7 +967,8 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
       error: message,
       spreadsheetId: sheetId,
       tabsProcessed: 0, totalUpdated: 0, totalFailed: 0, totalUnreachable: 0,
-      totalBanned: 0, totalDeleted: 0, totalFormulasKept: 0, uniqueAccounts: 0,
+      totalBanned: 0, totalDeleted: 0, totalFormulasKept: 0, totalStatusSkipped: 0,
+      uniqueAccounts: 0,
       resolvedFromRemote: 0, resolvedFromChain: 0,
       karmaApiUrl: process.env.KARMA_OSINT_URL || "unset",
       apiWarmupMs: 0,

@@ -431,7 +431,7 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 | `KARMA_BATCH_CHUNK` | Names per `POST /api/external/batch/karma` (service caps at `KARMA_BATCH_MAX`) |
 | `KARMA_SYNC_CONCURRENCY` | Simultaneous local-chain lookups |
 | `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |
-| `KARMA_SYNC_INTERVAL_HOURS` | Scheduler interval (default 6) |
+| `KARMA_SYNC_INTERVAL_MINUTES` | Scheduler interval (default 20, live 15) |
 
 ### Sessions come from a pool, not from one cookie
 The service never depends on a single `reddit_session`. It rotates a **pool of
@@ -533,14 +533,35 @@ resolving accounts.
 5. **Dedupe across all tabs**, resolve once, fan results back to every row.
 6. **Write contiguous column blocks** (one range per column per tab), not per-cell ranges.
 
+### Status labels are the tab's chips, and formulas are the operator's
+Two rules keep the workbook looking hand-maintained:
+
+- **A Table keeps its dropdown in `tables[].columnProperties[].dataValidationRule`**,
+  not in the cell's `dataValidation` (empty on the worker tabs). Reading only the
+  classic rule is how `Banned` lands as plain bold text with a caret next to it —
+  right value, but the column never heard of it, so it does not colour and does
+  not filter. The options are read **per tab** on every run. A tab whose list has
+  no such chip gets no such value written; the cell is skipped and counted in
+  `totalStatusSkipped`.
+- **A cell that holds a formula is never written.** The Age column is
+  `=DATEDIF(D2,TODAY(),"D")` and keeps itself current; overwriting it with
+  Reddit's number freezes that row forever, which is exactly the column of
+  static numbers next to rows that still calculate. Every mapped column is read
+  once in `FORMULA` mode, and a cell whose source starts with `=` is skipped and
+  counted in `totalFormulasKept`.
+
+Both counters come back on `/api/admin/karma-sheet/state` under `lastRun`, so a
+run that writes 891 karma cells, keeps 711 formulas and skips 0 statuses is
+self-explanatory.
+
 ### Outcomes
 | Outcome | Sheet effect |
 |---|---|
-| `ok` (verified) | total / post / comment karma, age, `status=active`, `updated` |
-| `ok` but karma unverified (RSS/archive path) | age only, `status=karma unverified`, karma left alone |
-| `banned` | `status=banned`, `updated`, karma preserved |
-| `deleted` | `status=deleted`, `updated`, karma preserved |
-| `unreachable` | **nothing written** — a dead proxy must never zero a karma value |
+| `ok` (verified) | total / post / comment karma, `updated`; **Status untouched** — it is the operator's tracker |
+| `ok` but karma unverified | nothing but `updated`; no guessed karma, no age, no status |
+| `banned` | the tab's own `Banned` chip, `updated`, karma preserved |
+| `deleted` | the tab's own `Deleted` chip, `updated`, karma preserved |
+| `unreachable` | **nothing written** — a dead session must never zero a karma value |
 
 Rows are re-read every run, so accounts added or removed between runs need no bookkeeping.
 

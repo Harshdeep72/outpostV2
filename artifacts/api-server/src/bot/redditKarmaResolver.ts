@@ -66,6 +66,10 @@ export interface ResolveStats {
 interface OsintBatchEntry {
   success?: boolean;
   message?: string;
+  /** True when the service served its last-known-good snapshot instead of a
+   *  fresh read because it could not reach Reddit. Never sheet-authoritative. */
+  stale?: boolean;
+  stale_age_secs?: number;
   data?: {
     username?: string;
     status?: string;
@@ -148,6 +152,16 @@ function normalizeOsint(entry: OsintBatchEntry | undefined): KarmaOutcome | null
   if (!entry) return null;
   const d = entry.data;
   const status = (d?.status || "").toLowerCase();
+
+  // A stale snapshot means "the service could not reach Reddit and is reading
+  // from memory". It must not be written over a real karma value as if fresh.
+  if (entry.stale === true) {
+    return {
+      kind: "unreachable",
+      detail: `stale snapshot (${entry.stale_age_secs ?? 0}s old) — upstream cannot reach Reddit`,
+    };
+  }
+
 
   if (entry.success === true && d && (status === "active" || status === "valid")) {
     const total = Number(d.total_karma ?? 0);

@@ -66,6 +66,9 @@ export interface ResolveStats {
 interface OsintBatchEntry {
   success?: boolean;
   message?: string;
+  /** The karma service stopped the batch because Reddit is rate-limiting the
+   *  session. Nothing was fetched for this name; retry on the next run. */
+  throttled?: boolean;
   /** True when the service served its last-known-good snapshot instead of a
    *  fresh read because it could not reach Reddit. Never sheet-authoritative. */
   stale?: boolean;
@@ -92,6 +95,7 @@ const OSINT_TIMEOUT_MS = Number(process.env.KARMA_BATCH_TIMEOUT_MS ?? 45_000);
 const OSINT_RETRIES = 1;
 const OSINT_CHUNK = Math.max(1, Math.min(100, Number(process.env.KARMA_BATCH_CHUNK ?? 30)));
 let warnedAboutKey = false;
+let warnedAboutThrottle = false;
 const UPSTREAM_DEAD = /reddit api unreachable|all fetch attempts failed|proxy .*blocked/i;
 
 /**
@@ -143,6 +147,14 @@ async function postBatch(base: string, usernames: string[], timeoutMs: number): 
     }
     if (!res.ok) return null;
     const body = (await res.json().catch(() => null)) as OsintBatchResponse | null;
+    const throttled = (body as any)?.throttled === true;
+    if (throttled && !warnedAboutThrottle) {
+      warnedAboutThrottle = true;
+      logger.warn(
+        { base },
+        "Karma resolver: Reddit is rate-limiting the session — this run stops here, the next one continues the sweep",
+      );
+    }
     const provider = typeof body?.provider_error === "string" ? body.provider_error.trim() : "";
     if (provider) {
       if (provider !== lastProviderError) {

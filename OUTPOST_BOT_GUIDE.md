@@ -433,6 +433,34 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 | `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |
 | `KARMA_SYNC_INTERVAL_HOURS` | Scheduler interval (default 6) |
 
+### The Reddit session must be authenticated for speed
+`REDDIT_SESSION_COOKIE` currently holds an **expired** `reddit_session`. Reddit
+still renders public profile pages for that cookie, so karma keeps resolving —
+the service just counts as an anonymous client, and anonymous is what Reddit
+limits to a trickle from a datacenter IP.
+
+Check it without guessing:
+
+```bash
+curl -s https://reddit-karma-api.onrender.com/health | jq '{session_authenticated,session_detail}'
+# {"session_authenticated":false,"session_detail":"cookie present but the session is anonymous — it expired"}
+```
+
+`/api/v1/me` is the test: a live session returns a `name`, an expired one
+returns only feature flags. The run summary carries the same fact as
+`sessionWarning`, and `/health` reports it. To fix it, copy a fresh
+`reddit_session` cookie out of a logged-in browser session into
+`REDDIT_SESSION_COOKIE` on **both** Render services.
+
+### The pace is learned, not configured
+Reddit's anonymous allowance cannot be stated in advance — it depends on the IP's
+history and on whether the session is authenticated. So the gap between profile
+loads **doubles** on every 429 and **decays 3%** on every success, inside
+`PROFILE_MIN_GAP_MS` (floor, default 3 000) and `PROFILE_MAX_GAP_MS` (ceiling,
+default 20 000). `/health` reports the live value as `profile_gap_ms`. A refusal
+that survives one retry stops the batch; the sheet rows stay untouched and the
+next run picks them up.
+
 ### Built for Reddit's session limit
 Reddit throttles the *session*, not the IP: the service gets ~200 profile loads
 and then everything is 429 for minutes. One 1 300-account burst therefore always
@@ -454,8 +482,14 @@ At 1 500 ms per load a 250-account slice takes ~6.5 min, well inside the
 ### Write access is required, read access is not enough
 The Google account connected in Dashboard → Settings must be an **Editor** on
 the workbook. A viewer account reads the tabs fine and fails at the first write
-with `PERMISSION_DENIED`, which the run now reports as *"can read … but not
-write it — share it as Editor"*, with the resolution counts kept.
+with `PERMISSION_DENIED`, which the run reports as *"can read … but not write it
+— share it as Editor"*.
+
+The connection itself is proven healthy: with the same refresh token the service
+can create and delete its own spreadsheet, so the credential and the
+`spreadsheets` scope are fine and the only missing piece is the share. The run
+tests this in a second with a no-op title write, before it spends minutes
+resolving accounts.
 
 ### Per-run flow
 1. **Wake** the karma service (`GET /health`, up to 90 s — Render free instances sleep).

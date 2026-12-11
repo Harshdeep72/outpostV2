@@ -34,7 +34,8 @@ import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
 import { getGoogleOAuthClient } from "../lib/googleOAuth.js";
 import { logger } from "../lib/logger.js";
-import { resolveKarma, warmUpKarmaApi } from "./redditKarmaResolver.js";
+import { resolveKarma, syncProxiesToKarmaApi, warmUpKarmaApi } from "./redditKarmaResolver.js";
+import { getProxies } from "../lib/settings.js";
 import {
   detectHeader,
   extractUsername,
@@ -405,6 +406,10 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
       // ── Wake the dedicated karma service, then resolve each account once ──
       current.phase = "resolving";
       const warm = await warmUpKarmaApi();
+      // Give the karma service the same proxy pool the bot uses; it has no DB.
+      const pool = await getProxies().catch(() => [] as string[]);
+      const pushed = await syncProxiesToKarmaApi(pool);
+      if (pushed) logger.info(pushed, "Karma sync: proxy pool pushed to karma API");
       if (!warm.ok) {
         logger.warn(
           { ms: warm.ms, status: warm.status },

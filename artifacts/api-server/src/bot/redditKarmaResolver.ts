@@ -370,6 +370,41 @@ export async function resolveKarma(
 }
 
 /**
+ * Hand the operator's proxy pool (dashboard → Settings → Proxies, stored in
+ * Postgres) to the karma service. The service keeps its own copy in memory and
+ * has no database access, so this is how one place to edit proxies serves both
+ * deployments. Safe to call every run: it replaces the pool and resets the
+ * failure counters.
+ */
+export async function syncProxiesToKarmaApi(
+  proxies: string[],
+): Promise<{ ok: boolean; total: number; enabled: boolean } | null> {
+  const base = osintBase();
+  const { fetch: undiciFetch } = await import("undici");
+  try {
+    const res = await undiciFetch(`${base}/api/external/admin/set-proxies`, {
+      method: "POST",
+      headers: osintHeaders(),
+      body: JSON.stringify({ proxies, enabled: proxies.length > 0 }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      logger.warn({ base, status: res.status }, "Karma sync: proxy push rejected by karma API");
+      return null;
+    }
+    const body = (await res.json().catch(() => null)) as any;
+    return {
+      ok: Boolean(body?.success),
+      total: Number(body?.proxy_total ?? 0),
+      enabled: Boolean(body?.proxy_enabled),
+    };
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Karma sync: proxy push failed");
+    return null;
+  }
+}
+
+/**
  * Wake the karma service before the first batch. Render free instances sleep
  * after ~15 min idle and take 30-60 s to boot; without this the cold start
  * eats the probe timeout and the run falls back to the local chain for no

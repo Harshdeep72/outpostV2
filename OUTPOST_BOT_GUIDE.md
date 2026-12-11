@@ -433,10 +433,35 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 | `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |
 | `KARMA_SYNC_INTERVAL_HOURS` | Scheduler interval (default 6) |
 
+### Built for Reddit's session limit
+Reddit throttles the *session*, not the IP: the service gets ~200 profile loads
+and then everything is 429 for minutes. One 1 300-account burst therefore always
+ended with half the workbook unresolved. So:
+
+- the karma service paces page loads (`PROFILE_MIN_GAP_MS`, default 1 500 ms,
+  shared across all workers) and latches a cooldown on 429
+  (`PROFILE_429_COOLDOWN_SECS`, default 300). `batch/karma` stops early and
+  returns `throttled: true` instead of spending the budget on refusals.
+- the sync resolves a **slice** (`KARMA_SYNC_SLICE`, default 250) starting at a
+  cursor persisted in `system_settings.karma_sheet_cursor`, then advances and
+  wraps. Runs are scheduled in minutes (`KARMA_SYNC_INTERVAL_MINUTES`, default
+  20), so the whole workbook is covered across ~6 short runs instead of one
+  40-minute one, and karma stays fresh within ~2 h.
+
+At 1 500 ms per load a 250-account slice takes ~6.5 min, well inside the
+20-minute budget and the free instance's patience.
+
+### Write access is required, read access is not enough
+The Google account connected in Dashboard → Settings must be an **Editor** on
+the workbook. A viewer account reads the tabs fine and fails at the first write
+with `PERMISSION_DENIED`, which the run now reports as *"can read … but not
+write it — share it as Editor"*, with the resolution counts kept.
+
 ### Per-run flow
 1. **Wake** the karma service (`GET /health`, up to 90 s — Render free instances sleep).
 2. **Push the proxy pool** (`POST /api/external/admin/set-proxies`). The service has no database, so the pool in `system_settings.proxies` is pushed every run. One place to edit proxies, both deployments use it.
 3. **Read every tab** (`'tab'!A1:ZZ`, `UNFORMATTED_VALUE`) — no fixed row window.
+3b. **Take this run's slice** from the persisted cursor and resolve only that.
 4. **Detect layout per tab** — real header row (merged two-row headers supported), username column chosen by how many values parse as a username, karma columns accepted only if they hold numbers.
 5. **Dedupe across all tabs**, resolve once, fan results back to every row.
 6. **Write contiguous column blocks** (one range per column per tab), not per-cell ranges.

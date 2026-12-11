@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { timingSafeEqual } from "node:crypto";
 import { db, pool } from "@workspace/db";
 import { users, tasks, submissions, campaigns, claims, redditAccounts } from "@workspace/db";
 import { eq, ilike, or, sql, desc, and } from "drizzle-orm";
@@ -3787,6 +3788,28 @@ router.delete("/claim-blocks/:taskId/:discordId", requireAdminRole, async (req, 
   }
 });
 
+// The karma-sheet endpoints are also reachable server-to-server with the
+// shared service key (the same secret the bot sends to the karma API). The
+// sync is a scheduled/ops operation: without this, the only way to trigger or
+// inspect it is a browser session, which no cron or deploy check has.
+function karmaServiceKey(): string {
+  return (process.env.KARMA_SYNC_KEY || process.env.KARMA_OSINT_KEY || "").trim();
+}
+
+async function requireAuthOrServiceKey(req: any, res: any, next: any) {
+  const presented = String(req.headers?.["x-karma-key"] || req.headers?.["x-api-key"] || "").trim();
+  const expected = karmaServiceKey();
+  if (presented && expected && presented.length === expected.length) {
+    const a = Buffer.from(presented);
+    const b = Buffer.from(expected);
+    if (a.length === b.length && timingSafeEqual(a, b)) {
+      next();
+      return;
+    }
+  }
+  await requireAuth(req, res, next);
+}
+
 // ---------------------------------------------------------------------------
 // Karma sheet — read/sync endpoints for the worker karma workbook.
 //   GET  /admin/karma-sheet/state    → live progress + last run
@@ -3794,7 +3817,7 @@ router.delete("/claim-blocks/:taskId/:discordId", requireAdminRole, async (req, 
 //   POST /admin/karma-sheet/sync     → trigger a full sync
 // All three use the Google account connected in Dashboard → Settings.
 // ---------------------------------------------------------------------------
-router.get("/karma-sheet/state", requireAuth, async (_req, res) => {
+router.get("/karma-sheet/state", requireAuthOrServiceKey, async (_req, res) => {
   try {
     const { getKarmaSheetSyncState, getLastKarmaSheetRun } = await import("../bot/karmaSheetUpdater.js");
     const state = getKarmaSheetSyncState();
@@ -3810,7 +3833,7 @@ router.get("/karma-sheet/state", requireAuth, async (_req, res) => {
 // starve the OSINT service the bot uses for live verification. This endpoint
 // proves the wiring end to end: service up, shared key accepted, Reddit
 // actually reachable through it.
-router.get("/karma-sheet/api-health", requireAuth, async (_req, res) => {
+router.get("/karma-sheet/api-health", requireAuthOrServiceKey, async (_req, res) => {
   const url = (process.env.KARMA_OSINT_URL || process.env.REDDIT_BULK_OSINT_URL || "").replace(/\/+$/, "");
   const key = process.env.KARMA_OSINT_KEY?.trim() || "";
   if (!url) {
@@ -3862,7 +3885,7 @@ router.get("/karma-sheet/api-health", requireAuth, async (_req, res) => {
   }
 });
 
-router.get("/karma-sheet/inspect", requireAuth, async (req, res) => {
+router.get("/karma-sheet/inspect", requireAuthOrServiceKey, async (req, res) => {
   try {
     const { inspectKarmaSheet } = await import("../bot/karmaSheetUpdater.js");
     const spreadsheetId = typeof req.query.spreadsheetId === "string" ? req.query.spreadsheetId : undefined;
@@ -3874,7 +3897,7 @@ router.get("/karma-sheet/inspect", requireAuth, async (req, res) => {
   }
 });
 
-router.post("/karma-sheet/sync", requireAuth, async (req, res) => {
+router.post("/karma-sheet/sync", requireAuthOrServiceKey, async (req, res) => {
   try {
     const { getKarmaSheetSyncState, runKarmaSheetUpdate } = await import("../bot/karmaSheetUpdater.js");
     if (getKarmaSheetSyncState().running) {

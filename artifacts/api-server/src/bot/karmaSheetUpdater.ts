@@ -212,7 +212,12 @@ async function readStatusVocabulary(
   sheetId: string,
   probes: Array<{ tab: string; a1: string }>,
 ): Promise<Map<string, string>> {
-  const vocabulary = new Map<string, string>();
+  // Seed with the two verdicts this sync itself can write, so an old
+  // \`deleted\` gets normalised even though no chip for it exists yet.
+  const vocabulary = new Map<string, string>([
+    ["banned", "Banned"],
+    ["deleted", "Deleted"],
+  ]);
   if (probes.length === 0) return vocabulary;
   try {
     const resp = await api.spreadsheets.get({
@@ -272,9 +277,7 @@ function canonicalStatus(vocabulary: Map<string, string>, current: unknown): str
 
 /** The operator's exact label for a status, or a sane default when there is none. */
 function statusLabel(vocabulary: Map<string, string>, kind: "banned" | "deleted"): string {
-  const fromSheet = vocabulary.get(kind);
-  if (fromSheet) return fromSheet;
-  return kind === "banned" ? "Banned" : "Deleted";
+  return vocabulary.get(kind) ?? (kind === "banned" ? "Banned" : "Deleted");
 }
 
 async function readTab(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<unknown[][]> {

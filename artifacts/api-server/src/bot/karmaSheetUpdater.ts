@@ -285,6 +285,9 @@ export interface SheetInspection {
  */
 export function explainSheetsError(err: unknown, title?: string): string {
   const raw = (err as Error)?.message || String(err ?? "Unknown error");
+  // Already explained once (assertWriteAccess throws the friendly text and the
+  // outer catch sees it too) — do not wrap it in itself.
+  if (raw.includes("Share the workbook with that account as")) return raw;
   const name = title ? `"${title}"` : "the karma workbook";
   if (/does not have permission|PERMISSION_DENIED|insufficient permission/i.test(raw)) {
     return (

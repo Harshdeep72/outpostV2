@@ -248,6 +248,30 @@ export interface SheetInspection {
   tabs: TabInspection[];
 }
 
+/**
+ * Turn a Google API failure into something an operator can act on. A raw
+ * "The caller does not have permission" reads like a bug; it is a sharing
+ * setting, and the sheet is the one place it is fixed.
+ */
+export function explainSheetsError(err: unknown, title?: string): string {
+  const raw = (err as Error)?.message || String(err ?? "Unknown error");
+  const name = title ? `"${title}"` : "the karma workbook";
+  if (/does not have permission|PERMISSION_DENIED|insufficient permission/i.test(raw)) {
+    return (
+      `The Google account connected in Dashboard → Settings can read ${name} but not write it. ` +
+      `Share the workbook with that account as **Editor**, then run the sync again. ` +
+      `Underlying error: ${raw}`
+    );
+  }
+  if (/invalid_grant/i.test(raw)) {
+    return `The Google connection has expired. Reconnect the account in Dashboard → Settings → Google. Underlying error: ${raw}`;
+  }
+  if (/quota exceeded|rateLimitExceeded|RESOURCE_EXHAUSTED/i.test(raw)) {
+    return `Google Sheets write quota hit. The next run will retry; no data was changed twice. Underlying error: ${raw}`;
+  }
+  return raw;
+}
+
 export async function inspectKarmaSheet(spreadsheetId?: string): Promise<SheetInspection> {
   const sheetId = (spreadsheetId || process.env.KARMA_SPREADSHEET_ID || DEFAULT_KARMA_SHEET_ID).trim();
   try {
@@ -537,7 +561,23 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         tabResults.push(base);
       }
 
-      const writtenRanges = await flushWrites(api, sheetId, pending);
+      // The write is a separate phase on purpose. Reading the workbook and
+      // resolving 1 300+ accounts is minutes of work; losing all of it because
+      // the account can view but not edit would be a waste of the run and would
+      // erase the numbers that explain what happened.
+      let writtenRanges = 0;
+      let writeError: string | null = null;
+      if (pending.length > 0) {
+        try {
+          writtenRanges = await flushWrites(api, sheetId, pending);
+        } catch (err) {
+          writeError = explainSheetsError(err, spreadsheetTitle);
+          logger.error(
+            { err, ranges: pending.length },
+            "Karma sheet sync: write phase failed — the resolved results are kept in this run's summary",
+          );
+        }
+      }
       // Attribute written ranges back per tab (best effort, for reporting).
       const writtenByTab = new Map<string, number>();
       for (const p of pending) writtenByTab.set(p.tab, (writtenByTab.get(p.tab) ?? 0) + 1);
@@ -545,7 +585,8 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
 
       const finishedAt = new Date().toISOString();
       const summary: KarmaSheetRunSummary = {
-        ok: true,
+        ok: !writeError,
+        error: writeError ?? undefined,
         spreadsheetId: sheetId,
         spreadsheetTitle,
         tabsProcessed: tabResults.length,
@@ -592,7 +633,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
     void persistLastRun(summary).catch(() => {});
     return summary;
   } catch (err) {
-    const message = (err as Error).message || "Unknown error";
+    const message = explainSheetsError(err);
     logger.error({ err }, "runKarmaSheetUpdate failed");
     const summary: KarmaSheetRunSummary = {
       ok: false,

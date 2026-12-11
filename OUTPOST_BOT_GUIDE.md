@@ -452,8 +452,29 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 
 Rows are re-read every run, so accounts added or removed between runs need no bookkeeping.
 
+### When the pool, not Reddit, is broken
+`curl -sf` style probes lie here: the karma service answers HTTP 200 with
+`"Reddit API unreachable"` whether Reddit blocked it or the proxy plan ran out.
+The service now distinguishes the two:
+
+- `/health` → `proxy_provider_error: {reason, age_secs}` when the provider
+  refused service (Webshare answers `CONNECT` with `HTTP 402
+  X-Webshare-Reason: bandwidthlimit`; curl-cffi surfaces that as *"CONNECT
+  tunnel failed, response 402"*, so the status is read from the error text).
+- `POST /api/external/batch/karma` → `"provider_error"` alongside `results`.
+- A provider refusal quarantines the pool on the first attempt instead of
+  retrying five times per URL, and the reason is latched for 15 minutes.
+- Replacing the pool (`set-proxies`) clears the latch and the circuit cooldown,
+  so a topped-up plan is live on the next request.
+- The sync records the reason as `providerError` in `lastRun`, so a run where
+  1 367 accounts fail says *why*.
+
 ### Endpoints
 `GET /api/admin/karma-sheet/state` · `GET /api/admin/karma-sheet/inspect` · `POST /api/admin/karma-sheet/sync` · `GET /api/admin/karma-sheet/api-health`
+
+Ops can call these without a browser session by sending the shared service key
+as `x-karma-key` (or `x-api-key`), matching `KARMA_SYNC_KEY` / `KARMA_OSINT_KEY`
+— compared in constant time.
 
 ## 7. Database Schema
 

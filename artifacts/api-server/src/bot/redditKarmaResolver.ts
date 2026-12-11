@@ -184,10 +184,21 @@ async function postBatch(base: string, usernames: string[], timeoutMs: number): 
 }
 
 /** True when the upstream returned at least one real, current account record. */
+/**
+ * Did the karma service actually look at Reddit?
+ *
+ * A well-formed answer with a status is proof of life even when `success` is
+ * false: a banned account answers `{success:false, data:{status:"banned"}}` by
+ * design. Requiring `success === true` made two banned probe accounts look like
+ * a dead upstream, which dropped the whole run onto the legacy Arctic Shift
+ * chain — dozens of requests per account, and the exact fallback that got the
+ * egress rate-limited in the first place. An unreachable result has no `data`,
+ * so this still catches a genuinely broken service.
+ */
 function hasLiveData(resp: OsintBatchResponse | null): boolean {
   if (!resp?.results) return false;
   return Object.values(resp.results).some(
-    (r) => r?.success === true && typeof r?.data?.status === "string" && r.data.status.length > 0,
+    (r) => typeof r?.data?.status === "string" && r.data.status.length > 0,
   );
 }
 
@@ -327,7 +338,10 @@ export async function resolveKarma(
   // ── 1. Remote batch, only after a real-data probe ────────────────────────
   if (remoteMode !== "off") {
     const base = osintBase();
-    const probeNames = unique.slice(0, Math.min(2, unique.length));
+    // Probe with a name Reddit is guaranteed to know. Testing the first two
+    // sheet rows tested whether those two accounts were alive, not whether the
+    // service was — and they are often exactly the banned ones.
+    const probeNames = ["spez"];
     const probe = await postBatch(base, probeNames, 12_000);
     if (hasLiveData(probe)) {
       stats.remoteMode = "osint";

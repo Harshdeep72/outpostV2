@@ -34,7 +34,7 @@ import { sql } from "drizzle-orm";
 import { db } from "@workspace/db";
 import { getGoogleOAuthClient } from "../lib/googleOAuth.js";
 import { logger } from "../lib/logger.js";
-import { resolveKarma, syncProxiesToKarmaApi, warmUpKarmaApi } from "./redditKarmaResolver.js";
+import { lastProviderError, resolveKarma, syncProxiesToKarmaApi, warmUpKarmaApi } from "./redditKarmaResolver.js";
 import { getProxies } from "../lib/settings.js";
 import {
   detectHeader,
@@ -91,6 +91,9 @@ export interface KarmaSheetRunSummary {
   resolvedFromChain: number;
   /** Which service answered: dedicated karma API or the shared OSINT one. */
   karmaApiUrl: string;
+  /** Why the karma service's proxy pool is broken, when it is (e.g. the plan
+   *  is out of bandwidth). Explains a run where every account is unreachable. */
+  providerError?: string | null;
   /** Cold-start / wake-up time for the karma service, ms. */
   apiWarmupMs: number;
   apiWarmupOk: boolean;
@@ -549,6 +552,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         totalUpdated: tabResults.reduce((n, t) => n + t.updated, 0),
         totalFailed: tabResults.reduce((n, t) => n + t.failed, 0),
         totalUnreachable: tabResults.reduce((n, t) => n + t.unreachable, 0),
+        providerError: lastProviderError,
         totalBanned: tabResults.reduce((n, t) => n + t.banned, 0),
         totalDeleted: tabResults.reduce((n, t) => n + t.deleted, 0),
         uniqueAccounts: stats.unique,
@@ -570,6 +574,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           uniqueAccounts: summary.uniqueAccounts,
           updated: summary.totalUpdated,
           unreachable: summary.totalUnreachable,
+          providerError: summary.providerError ?? undefined,
           banned: summary.totalBanned,
           deleted: summary.totalDeleted,
           writtenRanges,

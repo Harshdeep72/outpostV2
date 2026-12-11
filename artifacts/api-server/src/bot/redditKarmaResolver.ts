@@ -83,6 +83,9 @@ interface OsintBatchEntry {
 type OsintBatchResponse = {
   success?: boolean;
   results?: Record<string, OsintBatchEntry>;
+  /** Set when the service's whole proxy pool is broken, e.g. an exhausted
+   *  provider plan — the reason every account came back unreachable. */
+  provider_error?: string | null;
 };
 
 const OSINT_TIMEOUT_MS = Number(process.env.KARMA_BATCH_TIMEOUT_MS ?? 45_000);
@@ -117,6 +120,11 @@ function osintHeaders(): Record<string, string> {
   return headers;
 }
 
+/** Last pool-level failure reported by the karma service (e.g. a proxy plan
+ *  that is out of bandwidth). Not a per-account result: it explains why every
+ *  account came back unreachable, and it is what an operator needs to see. */
+export let lastProviderError: string | null = null;
+
 async function postBatch(base: string, usernames: string[], timeoutMs: number): Promise<OsintBatchResponse | null> {
   const { fetch: undiciFetch } = await import("undici");
   try {
@@ -134,7 +142,15 @@ async function postBatch(base: string, usernames: string[], timeoutMs: number): 
       );
     }
     if (!res.ok) return null;
-    return (await res.json().catch(() => null)) as OsintBatchResponse | null;
+    const body = (await res.json().catch(() => null)) as OsintBatchResponse | null;
+    const provider = typeof body?.provider_error === "string" ? body.provider_error.trim() : "";
+    if (provider) {
+      if (provider !== lastProviderError) {
+        logger.error({ base, provider }, "Karma resolver: the proxy plan is broken, not Reddit");
+      }
+      lastProviderError = provider;
+    }
+    return body;
   } catch {
     return null;
   }

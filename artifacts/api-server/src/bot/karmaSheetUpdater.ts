@@ -350,6 +350,22 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
   const sheetId = (spreadsheetId || process.env.KARMA_SPREADSHEET_ID || DEFAULT_KARMA_SHEET_ID).trim();
 
   try {
+    // Reddit-side prep runs BEFORE the Google auth path: the karma service and
+    // the proxy pool have nothing to do with whether the sheet is reachable,
+    // and a broken Google token must not stop the service from being fed.
+    const warm = await warmUpKarmaApi();
+    if (!warm.ok) {
+      logger.warn(
+        { ms: warm.ms, status: warm.status },
+        "Karma sync: dedicated karma API did not answer /health — the run will use whatever fallback is configured",
+      );
+    } else if (warm.ms > 5_000) {
+      logger.info({ ms: warm.ms }, "Karma sync: karma API was cold, woke it before resolving");
+    }
+    const proxyPool = await getProxies().catch(() => [] as string[]);
+    const pushed = await syncProxiesToKarmaApi(proxyPool);
+    if (pushed) logger.info(pushed, "Karma sync: proxy pool pushed to karma API");
+
     const summary = await withSheets(async (api) => {
       current.phase = "discovering";
       const meta = await api.spreadsheets.get({
@@ -405,19 +421,6 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
 
       // ── Wake the dedicated karma service, then resolve each account once ──
       current.phase = "resolving";
-      const warm = await warmUpKarmaApi();
-      // Give the karma service the same proxy pool the bot uses; it has no DB.
-      const pool = await getProxies().catch(() => [] as string[]);
-      const pushed = await syncProxiesToKarmaApi(pool);
-      if (pushed) logger.info(pushed, "Karma sync: proxy pool pushed to karma API");
-      if (!warm.ok) {
-        logger.warn(
-          { ms: warm.ms, status: warm.status },
-          "Karma sync: dedicated karma API did not answer /health — the run will use whatever fallback is configured",
-        );
-      } else if (warm.ms > 5_000) {
-        logger.info({ ms: warm.ms }, "Karma sync: karma API was cold, woke it before resolving");
-      }
 
       const { results, stats } = await resolveKarma(Array.from(accounts.values()).map((a) => a.display), {
         concurrency: Number(process.env.KARMA_SYNC_CONCURRENCY ?? 6),

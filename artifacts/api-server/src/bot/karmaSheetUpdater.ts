@@ -49,7 +49,11 @@ export type { TabColumnMap } from "./sheetLayout.js";
 
 /** The karma workbook: one tab per worker. */
 const DEFAULT_KARMA_SHEET_ID = "1zIC1yK_xc8jXqZt5r0Ys8VDjT1Y4Sp_hduQ0Fo8ILYs";
-const UPDATE_INTERVAL_MS = Math.max(15, Number(process.env.KARMA_SYNC_INTERVAL_HOURS ?? 6)) * 60 * 60 * 1000;
+// A slice-based run is minutes long, so the schedule is minutes too. The hours
+// variable is kept so an existing deployment keeps working unchanged.
+const UPDATE_INTERVAL_MS = process.env.KARMA_SYNC_INTERVAL_MINUTES
+  ? Math.max(5, Number(process.env.KARMA_SYNC_INTERVAL_MINUTES)) * 60 * 1000
+  : Math.max(15, Number(process.env.KARMA_SYNC_INTERVAL_HOURS ?? 6)) * 60 * 60 * 1000;
 const HEADER_SCAN_ROWS = 6;
 const MAX_WRITE_RANGES_PER_CALL = 40;
 const LAST_RUN_KEY = "karma_sheet_last_run";
@@ -87,6 +91,9 @@ export interface KarmaSheetRunSummary {
   totalBanned: number;
   totalDeleted: number;
   uniqueAccounts: number;
+  /** Where this run's slice started in the account list, and how many it took. */
+  sliceFrom?: number;
+  sliceSize?: number;
   resolvedFromRemote: number;
   resolvedFromChain: number;
   /** Which service answered: dedicated karma API or the shared OSINT one. */
@@ -444,13 +451,28 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           accounts.set(key, ref);
         }
       }
-      current.accountsTotal = accounts.size;
+      // ── Pick this run's slice ─────────────────────────────────────────────
+      const all = Array.from(accounts.values());
+      const sliceSize = Math.max(25, Math.min(Number(process.env.KARMA_SYNC_SLICE ?? 250), all.length || 250));
+      const cursor = await getKarmaCursor(sheetId, all.length);
+      const slice: AccountRef[] = [];
+      for (let i = 0; i < Math.min(sliceSize, all.length); i++) {
+        slice.push(all[(cursor + i) % all.length]!);
+      }
+      if (all.length > slice.length) {
+        logger.info(
+          { sliceFrom: cursor, sliceSize: slice.length, total: all.length },
+          "Karma sync: resolving a slice of the workbook this run",
+        );
+      }
+
+      current.accountsTotal = slice.length;
 
       // ── Wake the dedicated karma service, then resolve each account once ──
       current.phase = "resolving";
 
-      const { results, stats } = await resolveKarma(Array.from(accounts.values()).map((a) => a.display), {
-        concurrency: Number(process.env.KARMA_SYNC_CONCURRENCY ?? 6),
+      const { results, stats } = await resolveKarma(slice.map((a) => a.display), {
+        concurrency: Number(process.env.KARMA_SYNC_CONCURRENCY ?? 3),
         perNameTimeoutMs: 35_000,
         budgetMs: Number(process.env.KARMA_SYNC_BUDGET_MS ?? 20 * 60_000),
       });
@@ -597,6 +619,8 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         totalBanned: tabResults.reduce((n, t) => n + t.banned, 0),
         totalDeleted: tabResults.reduce((n, t) => n + t.deleted, 0),
         uniqueAccounts: stats.unique,
+        sliceFrom: cursor,
+        sliceSize: slice.length,
         resolvedFromRemote: stats.fromRemote,
         resolvedFromChain: stats.fromChain,
         karmaApiUrl: process.env.KARMA_OSINT_URL || process.env.REDDIT_BULK_OSINT_URL || process.env.REDDIT_OSINT_URL || "default",
@@ -624,6 +648,11 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         },
         "Karma sheet sync complete",
       );
+      // This slice has had its turn whether or not the write landed: the next
+      // run re-reads the sheet, so nothing is lost by moving on. Accounts that
+      // came back unreachable get another chance on the following sweep.
+      await setKarmaCursor(sheetId, (cursor + slice.length) % Math.max(1, all.length), all.length);
+
       return summary;
     });
 
@@ -663,6 +692,50 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
 // ---------------------------------------------------------------------------
 // Last-run persistence (so the dashboard still shows it after a restart)
 // ---------------------------------------------------------------------------
+
+// Reddit rate-limits the session: a burst of profile loads is fine for a few
+// hundred requests and then everything is 429 for minutes. So each run walks a
+// slice of the workbook and advances a cursor in the database; successive runs
+// cover the rest. This is also why a run never needs to hold the instance for
+// half an hour.
+const CURSOR_KEY = "karma_sheet_cursor";
+
+interface KarmaCursor {
+  spreadsheetId: string;
+  offset: number;
+  total: number;
+  updatedAt: string;
+}
+
+export async function getKarmaCursor(spreadsheetId: string, total: number): Promise<number> {
+  try {
+    const res = await db.execute<{ value: unknown }>(
+      sql`SELECT "value" FROM "system_settings" WHERE "key" = ${CURSOR_KEY} LIMIT 1`,
+    );
+    const raw = res.rows[0]?.value as KarmaCursor | undefined;
+    if (!raw || raw.spreadsheetId !== spreadsheetId) return 0;
+    // The workbook gains and loses accounts between runs, so an offset past the
+    // end simply wraps rather than skipping anyone.
+    if (!Number.isFinite(raw.offset) || raw.offset < 0) return 0;
+    return total > 0 ? raw.offset % total : 0;
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Karma sync: could not read cursor, starting at 0");
+    return 0;
+  }
+}
+
+async function setKarmaCursor(spreadsheetId: string, offset: number, total: number): Promise<void> {
+  const value: KarmaCursor = { spreadsheetId, offset, total, updatedAt: new Date().toISOString() };
+  try {
+    await db.execute(
+      sql`INSERT INTO "system_settings" ("key", "value", "updated_at")
+          VALUES (${CURSOR_KEY}, ${JSON.stringify(value)}::jsonb, NOW())
+          ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = NOW()`,
+    );
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Karma sync: could not persist cursor");
+  }
+}
 
 async function persistLastRun(summary: KarmaSheetRunSummary): Promise<void> {
   await db.execute(
@@ -705,5 +778,8 @@ export function startKarmaSheetUpdater(): void {
     void runKarmaSheetUpdate();
   }, UPDATE_INTERVAL_MS).unref();
 
-  logger.info({ intervalHours: UPDATE_INTERVAL_MS / 3_600_000 }, "Karma sheet auto-updater started");
+  logger.info(
+    { intervalMinutes: Math.round(UPDATE_INTERVAL_MS / 60_000), slice: process.env.KARMA_SYNC_SLICE ?? 250 },
+    "Karma sheet auto-updater started",
+  );
 }

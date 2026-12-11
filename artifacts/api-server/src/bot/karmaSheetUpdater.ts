@@ -74,6 +74,8 @@ export interface TabUpdateResult {
   banned: number;
   deleted: number;
   written: number;
+  /** Cells left alone because they hold the operator's own formula. */
+  formulasKept: number;
   skippedReason?: string;
   headers?: string[];
   mapping?: TabColumnMap;
@@ -90,6 +92,8 @@ export interface KarmaSheetRunSummary {
   totalUnreachable: number;
   totalBanned: number;
   totalDeleted: number;
+  /** Formula cells left alone — the Age column, mostly. */
+  totalFormulasKept: number;
   uniqueAccounts: number;
   /** Where this run's slice started in the account list, and how many it took. */
   sliceFrom?: number;
@@ -278,6 +282,57 @@ function canonicalStatus(vocabulary: Map<string, string>, current: unknown): str
 /** The operator's exact label for a status, or a sane default when there is none. */
 function statusLabel(vocabulary: Map<string, string>, kind: "banned" | "deleted"): string {
   return vocabulary.get(kind) ?? (kind === "banned" ? "Banned" : "Deleted");
+}
+
+/**
+ * Which of the cells we are about to write are formulas the operator owns?
+ *
+ * The Age column is the usual case: `=DATEDIF(D2,TODAY(),"D")` keeps itself
+ * current, and writing Reddit's number over it destroys the formula forever —
+ * which is exactly the sort of "not done correctly" that shows up as a column
+ * of static numbers next to rows that still calculate. So every mapped column
+ * is read once in FORMULA mode and any cell whose source starts with "=" is
+ * skipped: a formula cell is the operator's, not ours.
+ *
+ * One batchGet for the whole workbook, only the columns that could be written.
+ */
+async function collectFormulaCells(
+  api: sheets_v4.Sheets,
+  sheetId: string,
+  work: Array<{ tab: { title: string }; mapping: ColumnMap | null }>,
+): Promise<Set<string>> {
+  const cells = new Set<string>();
+  const ranges: Array<{ tab: string; col: number; key: string }> = [];
+  for (const w of work) {
+    if (!w.mapping) continue;
+    const map = w.mapping;
+    const cols = new Set(
+      ([map.totalKarma, map.postKarma, map.commentKarma, map.accountAge, map.status, map.updated] as number[])
+        .filter((c) => typeof c === "number" && c >= 0),
+    );
+    for (const col of cols) {
+      ranges.push({ tab: w.tab.title, col, key: `'${w.tab.title.replace(/'/g, "''")}'!${colIndexToA1(col)}1:${colIndexToA1(col)}2000` });
+    }
+  }
+  if (ranges.length === 0) return cells;
+
+  const resp = await api.spreadsheets.values.batchGet({
+    spreadsheetId: sheetId,
+    ranges: ranges.map((r) => r.key),
+    valueRenderOption: "FORMULA",
+    majorDimension: "ROWS",
+  });
+  const byRange = resp.data.valueRanges ?? [];
+  ranges.forEach((r, i) => {
+    const values = byRange[i]?.values ?? [];
+    values.forEach((row, rowIdx) => {
+      const raw = row?.[0];
+      if (typeof raw === "string" && raw.trimStart().startsWith("=")) {
+        cells.add(`${r.tab}\u0000${rowIdx + 1}\u0000${r.col}`);
+      }
+    });
+  });
+  return cells;
 }
 
 async function readTab(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<unknown[][]> {
@@ -472,7 +527,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
       error: "Karma sheet sync is already running.",
       spreadsheetId: spreadsheetId || DEFAULT_KARMA_SHEET_ID,
       tabsProcessed: 0, totalUpdated: 0, totalFailed: 0, totalUnreachable: 0,
-      totalBanned: 0, totalDeleted: 0, uniqueAccounts: 0,
+      totalBanned: 0, totalDeleted: 0, totalFormulasKept: 0, uniqueAccounts: 0,
       resolvedFromRemote: 0, resolvedFromChain: 0,
       karmaApiUrl: process.env.KARMA_OSINT_URL || "unset", apiWarmupMs: 0, apiWarmupOk: false,
       durationMs: 0, startedAt, finishedAt: new Date().toISOString(),
@@ -549,6 +604,13 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         }
         current.tabsDone++;
       }
+
+      // Formula cells are the operator's own: they keep themselves current and
+      // must never be overwritten with a static value.
+      const formulaCells = await collectFormulaCells(api, sheetId, work).catch((err) => {
+        logger.warn({ err }, "Karma sync: could not read formulas — refusing to guess, writing nothing over them");
+        return null;
+      });
 
       // ── Build the cross-tab account index ────────────────────────────────
       const accounts = new Map<string, AccountRef>();
@@ -640,6 +702,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           banned: 0,
           deleted: 0,
           written: 0,
+          formulasKept: 0,
           headers: w.header?.merged.filter((h) => h !== ""),
           mapping: w.mapping ? { ...w.mapping } : undefined,
         };
@@ -661,6 +724,11 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         const colChanges = new Map<number, Map<number, unknown>>();
         const put = (col: number, rowNum: number, value: unknown) => {
           if (col < 0) return;
+          // A formula lives here: `=DATEDIF(D2,TODAY(),"D")` and friends. Leave it.
+          if (formulaCells?.has(`${w.tab.title}\u0000${rowNum}\u0000${col}`)) {
+            base.formulasKept++;
+            return;
+          }
           const bucket = colChanges.get(col) ?? new Map<number, unknown>();
           bucket.set(rowNum, value);
           colChanges.set(col, bucket);
@@ -772,6 +840,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         sessionWarning: lastSessionWarning,
         totalBanned: tabResults.reduce((n, t) => n + t.banned, 0),
         totalDeleted: tabResults.reduce((n, t) => n + t.deleted, 0),
+        totalFormulasKept: tabResults.reduce((n, t) => n + t.formulasKept, 0),
         uniqueAccounts: stats.unique,
         sliceFrom: cursor,
         sliceSize: slice.length,
@@ -827,7 +896,7 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
       error: message,
       spreadsheetId: sheetId,
       tabsProcessed: 0, totalUpdated: 0, totalFailed: 0, totalUnreachable: 0,
-      totalBanned: 0, totalDeleted: 0, uniqueAccounts: 0,
+      totalBanned: 0, totalDeleted: 0, totalFormulasKept: 0, uniqueAccounts: 0,
       resolvedFromRemote: 0, resolvedFromChain: 0,
       karmaApiUrl: process.env.KARMA_OSINT_URL || "unset",
       apiWarmupMs: 0,

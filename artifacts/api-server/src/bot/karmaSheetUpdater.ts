@@ -648,10 +648,14 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
         },
         "Karma sheet sync complete",
       );
-      // This slice has had its turn whether or not the write landed: the next
-      // run re-reads the sheet, so nothing is lost by moving on. Accounts that
-      // came back unreachable get another chance on the following sweep.
-      await setKarmaCursor(sheetId, (cursor + slice.length) % Math.max(1, all.length), all.length);
+      // Advance by what was actually answered, not by the slice width: when
+      // Reddit throttles the session the batch stops early, and moving the
+      // cursor past accounts nobody looked at would silently skip them.
+      let answered = 0;
+      for (const outcome of results.values()) {
+        if (outcome.kind !== "unreachable") answered++;
+      }
+      await setKarmaCursor(sheetId, (cursor + answered) % Math.max(1, all.length), all.length);
 
       return summary;
     });

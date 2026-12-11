@@ -415,6 +415,46 @@ The racing mode fires 3 proxy requests + 1 direct connection simultaneously and 
 
 ---
 
+## 6b. Karma Sheet Sync (dedicated API)
+
+**Files:** `bot/karmaSheetUpdater.ts`, `bot/sheetLayout.ts`, `bot/redditKarmaResolver.ts`
+
+Keeps every worker tab of the karma workbook (`KARMA_SPREADSHEET_ID`, one tab per worker) current.
+
+### Why it runs on its own service
+A workbook with a few thousand accounts is thousands of Reddit profile reads. Running that against `REDDIT_OSINT_URL` would starve the priority semaphore the bot uses for live task verification, so the sync targets its own deployment of the `redditapi` service:
+
+| Variable | Meaning |
+|---|---|
+| `KARMA_OSINT_URL` | `https://reddit-karma-api.onrender.com` (own Render service) |
+| `KARMA_OSINT_KEY` | Shared secret; matches `KARMA_API_KEY` on that service and is sent as `x-api-key` |
+| `KARMA_BATCH_CHUNK` | Names per `POST /api/external/batch/karma` (service caps at `KARMA_BATCH_MAX`) |
+| `KARMA_SYNC_CONCURRENCY` | Simultaneous local-chain lookups |
+| `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |
+| `KARMA_SYNC_INTERVAL_HOURS` | Scheduler interval (default 6) |
+
+### Per-run flow
+1. **Wake** the karma service (`GET /health`, up to 90 s — Render free instances sleep).
+2. **Push the proxy pool** (`POST /api/external/admin/set-proxies`). The service has no database, so the pool in `system_settings.proxies` is pushed every run. One place to edit proxies, both deployments use it.
+3. **Read every tab** (`'tab'!A1:ZZ`, `UNFORMATTED_VALUE`) — no fixed row window.
+4. **Detect layout per tab** — real header row (merged two-row headers supported), username column chosen by how many values parse as a username, karma columns accepted only if they hold numbers.
+5. **Dedupe across all tabs**, resolve once, fan results back to every row.
+6. **Write contiguous column blocks** (one range per column per tab), not per-cell ranges.
+
+### Outcomes
+| Outcome | Sheet effect |
+|---|---|
+| `ok` (verified) | total / post / comment karma, age, `status=active`, `updated` |
+| `ok` but karma unverified (RSS/archive path) | age only, `status=karma unverified`, karma left alone |
+| `banned` | `status=banned`, `updated`, karma preserved |
+| `deleted` | `status=deleted`, `updated`, karma preserved |
+| `unreachable` | **nothing written** — a dead proxy must never zero a karma value |
+
+Rows are re-read every run, so accounts added or removed between runs need no bookkeeping.
+
+### Endpoints
+`GET /api/admin/karma-sheet/state` · `GET /api/admin/karma-sheet/inspect` · `POST /api/admin/karma-sheet/sync` · `GET /api/admin/karma-sheet/api-health`
+
 ## 7. Database Schema
 
 All tables are in `artifacts/db/src/schema.ts`, managed by Drizzle ORM migrations.

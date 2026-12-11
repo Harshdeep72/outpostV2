@@ -241,7 +241,7 @@ async function flushWrites(api: sheets_v4.Sheets, sheetId: string, writes: Pendi
  * requires permission for and that changes nothing. Throws with the operator
  * instruction instead of letting a 1 300-account resolve discover it later.
  */
-async function assertWriteAccess(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<void> {
+async function checkWriteAccess(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<string | null> {
   try {
     await api.spreadsheets.batchUpdate({
       spreadsheetId: sheetId,
@@ -249,8 +249,9 @@ async function assertWriteAccess(api: sheets_v4.Sheets, sheetId: string, title: 
         requests: [{ updateSpreadsheetProperties: { properties: { title }, fields: "title" } }],
       },
     });
+    return null;
   } catch (err) {
-    throw new Error(explainSheetsError(err, title));
+    return explainSheetsError(err, title);
   }
 }
 
@@ -477,11 +478,15 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           accounts.set(key, ref);
         }
       }
-      // ── Prove we may write before spending minutes resolving ──────────────
-      // A viewer account reads everything and fails at the first write, which
-      // used to cost a full resolve pass to discover. One no-op property update
-      // settles it in a second.
-      await assertWriteAccess(api, sheetId, spreadsheetTitle);
+      // ── Find out whether we may write at all ─────────────────────────────
+      // A viewer account reads everything and fails at the first write. One
+      // no-op title update settles that in a second. It does not abort the run:
+      // the resolution still tells the operator how many accounts are alive,
+      // banned or deleted, which is worth having while the share is sorted out.
+      const writeBlocked = await checkWriteAccess(api, sheetId, spreadsheetTitle);
+      if (writeBlocked) {
+        logger.warn({ sheet: spreadsheetTitle }, `Karma sync: writing is blocked — ${writeBlocked}`);
+      }
 
       // ── Pick this run's slice ─────────────────────────────────────────────
       const all = Array.from(accounts.values());
@@ -620,8 +625,8 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
       // the account can view but not edit would be a waste of the run and would
       // erase the numbers that explain what happened.
       let writtenRanges = 0;
-      let writeError: string | null = null;
-      if (pending.length > 0) {
+      let writeError: string | null = writeBlocked;
+      if (pending.length > 0 && !writeBlocked) {
         try {
           writtenRanges = await flushWrites(api, sheetId, pending);
         } catch (err) {
@@ -631,6 +636,12 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
             "Karma sheet sync: write phase failed — the resolved results are kept in this run's summary",
           );
         }
+      }
+      if (writeBlocked) {
+        logger.warn(
+          { resolved: pending.length },
+          "Karma sync: results resolved but not written — see the error for the fix",
+        );
       }
       // Attribute written ranges back per tab (best effort, for reporting).
       const writtenByTab = new Map<string, number>();

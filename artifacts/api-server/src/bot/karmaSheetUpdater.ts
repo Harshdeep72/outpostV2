@@ -165,7 +165,20 @@ async function withSheets<T>(fn: (api: sheets_v4.Sheets) => Promise<T>): Promise
       "Google account is not connected. Connect it in Dashboard → Settings → Google, then re-run the sync.",
     );
   }
-  return fn(google.sheets({ version: "v4", auth }));
+  try {
+    return await fn(google.sheets({ version: "v4", auth }));
+  } catch (err) {
+    // Google returns invalid_grant when the stored refresh token was revoked,
+    // expired (testing-mode consent screens expire them) or was issued to a
+    // different OAuth client. The fix is a reconnect, not a retry.
+    const message = (err as Error).message || "";
+    if (/invalid_grant/i.test(message)) {
+      throw new Error(
+        "Google connection has expired (invalid_grant). Reconnect the Google account in Dashboard → Settings → Google, then re-run the sync.",
+      );
+    }
+    throw err;
+  }
 }
 
 async function readTab(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<unknown[][]> {

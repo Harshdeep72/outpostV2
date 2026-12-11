@@ -452,6 +452,22 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 
 Rows are re-read every run, so accounts added or removed between runs need no bookkeeping.
 
+### No proxy needed any more
+`/user/<name>/about.json` answers **403** to a scraped session from a datacenter
+IP — the body is a 190 KB block page — while `/user/<name>/` itself answers
+**200** to the same cookie plus curl_cffi browser impersonation. So the karma
+service reads the profile page:
+
+| Source | Markup |
+|---|---|
+| `old.reddit.com/user/<name>/` (primary) | `<span class="karma">` = post, `<span class="karma comment-karma">` = comment, `<span class="age"><time datetime>` = join date |
+| `www.reddit.com/user/<name>/` (fallback) | `data-testid="karma-number"`, `"X post karma, Y comment karma"`, `data-testid="cake-day"` |
+
+`banned` / `suspended` / `deleted` are read from the page copy itself; a 404 from
+old.reddit is disambiguated against the www page so a ban is never recorded as a
+deletion. The proxy pool is still used when one is configured and healthy, but it
+is no longer required, and `/health` reports `reddit_reachable` from this path.
+
 ### When the pool, not Reddit, is broken
 `curl -sf` style probes lie here: the karma service answers HTTP 200 with
 `"Reddit API unreachable"` whether Reddit blocked it or the proxy plan ran out.

@@ -231,6 +231,26 @@ async function flushWrites(api: sheets_v4.Sheets, sheetId: string, writes: Pendi
   return written;
 }
 
+/**
+ * Confirm the connected Google account may edit this workbook.
+ *
+ * Writes the workbook's own title back to itself: a write the Sheets API
+ * requires permission for and that changes nothing. Throws with the operator
+ * instruction instead of letting a 1 300-account resolve discover it later.
+ */
+async function assertWriteAccess(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<void> {
+  try {
+    await api.spreadsheets.batchUpdate({
+      spreadsheetId: sheetId,
+      requestBody: {
+        requests: [{ updateSpreadsheetProperties: { properties: { title }, fields: "title" } }],
+      },
+    });
+  } catch (err) {
+    throw new Error(explainSheetsError(err, title));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Inspect (read-only structure dump)
 // ---------------------------------------------------------------------------
@@ -451,6 +471,12 @@ export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<Karma
           accounts.set(key, ref);
         }
       }
+      // ── Prove we may write before spending minutes resolving ──────────────
+      // A viewer account reads everything and fails at the first write, which
+      // used to cost a full resolve pass to discover. One no-op property update
+      // settles it in a second.
+      await assertWriteAccess(api, sheetId, spreadsheetTitle);
+
       // ── Pick this run's slice ─────────────────────────────────────────────
       const all = Array.from(accounts.values());
       const sliceSize = Math.max(25, Math.min(Number(process.env.KARMA_SYNC_SLICE ?? 250), all.length || 250));

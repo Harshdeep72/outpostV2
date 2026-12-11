@@ -70,11 +70,13 @@ def get_proxies():
                                 out.append(f"http://{host}:823")
                         else:
                             parts = stripped.split(":")
-                            if len(parts) == 4:
+                            if stripped.lower().startswith(("socks4://", "socks4a://", "socks5://", "socks5h://", "http://", "https://")):
+                                out.append(stripped)
+                            elif len(parts) == 4:
                                 host, port, user, pass_ = parts
                                 out.append(f"http://{user}:{pass_}@{host}:{port}")
                             else:
-                                out.append(f"http://{stripped}" if not stripped.startswith("http") else stripped)
+                                out.append(f"http://{stripped}")
             except Exception:
                 pass
             

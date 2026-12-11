@@ -1,30 +1,150 @@
-import { google } from "googleapis";
+// ===========================================================================
+// Karma sheet sync — keeps every worker tab's Reddit karma current.
+// ---------------------------------------------------------------------------
+// The sheet is operator-owned and NON-uniform: one tab per worker, columns in
+// whatever order that worker built them, header rows sometimes merged to two
+// rows, usernames sometimes pasted as `u/name` or as a full profile URL.
+// So this module never assumes a fixed layout. Per tab it:
+//
+//   1. Scans the first rows to find the real header row (most label hits).
+//   2. Scores every column by "how many of its values parse as a Reddit
+//      username" and picks the winner — not by header text alone.
+//   3. Maps karma/age/status/updated columns from header text, merging a
+//      two-row header ("Karma" + "Post") when present.
+//   4. Reads the ENTIRE tab (no fixed 500-row window).
+//   5. Dedupes usernames ACROSS every tab, resolves each name once, then
+//      fans the result back out to every row that references it.
+//
+// Rows are re-read on every run, so accounts added to the sheet are picked up
+// automatically and removed rows are simply absent — no bookkeeping, no stale
+// row indices. Banned/deleted accounts get a status update and keep their last
+// known karma instead of being silently zeroed.
+//
+// Writes are column-block updates (one range per column per tab), not one
+// range per cell, so a 3 000-row sheet stays far inside the Sheets write
+// quota.
+//
+// Auth: the Google account connected in the dashboard
+// (`system_settings.google_oauth_user`), same account that creates campaign
+// sheets. No service-account key, no separate login.
+// ===========================================================================
+
+import { google, type sheets_v4 } from "googleapis";
+import { sql } from "drizzle-orm";
+import { db } from "@workspace/db";
 import { getGoogleOAuthClient } from "../lib/googleOAuth.js";
 import { logger } from "../lib/logger.js";
+import { resolveKarma, warmUpKarmaApi } from "./redditKarmaResolver.js";
+import {
+  detectHeader,
+  extractUsername,
+  mapColumns,
+  type ColumnMap,
+  type DetectedHeader,
+  type TabColumnMap,
+} from "./sheetLayout.js";
 
+export type { TabColumnMap } from "./sheetLayout.js";
+
+/** The karma workbook: one tab per worker. */
 const DEFAULT_KARMA_SHEET_ID = "1zIC1yK_xc8jXqZt5r0Ys8VDjT1Y4Sp_hduQ0Fo8ILYs";
-const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours
-const BATCH_SIZE = 5; // Small batches so Vercel serverless finishes in ~1-3s without timing out
+const UPDATE_INTERVAL_MS = Math.max(15, Number(process.env.KARMA_SYNC_INTERVAL_HOURS ?? 6)) * 60 * 60 * 1000;
+const HEADER_SCAN_ROWS = 6;
+const MAX_WRITE_RANGES_PER_CALL = 40;
+const LAST_RUN_KEY = "karma_sheet_last_run";
 
-let started = false;
-let running = false;
+// ---------------------------------------------------------------------------
+// Public shapes
+// ---------------------------------------------------------------------------
+
 
 export interface TabUpdateResult {
   tab: string;
+  gid: number | null;
+  rows: number;
+  accounts: number;
   updated: number;
   failed: number;
+  unreachable: number;
+  banned: number;
+  deleted: number;
+  written: number;
   skippedReason?: string;
   headers?: string[];
+  mapping?: TabColumnMap;
 }
 
 export interface KarmaSheetRunSummary {
   ok: boolean;
   error?: string;
+  spreadsheetId: string;
   spreadsheetTitle?: string;
   tabsProcessed: number;
   totalUpdated: number;
   totalFailed: number;
+  totalUnreachable: number;
+  totalBanned: number;
+  totalDeleted: number;
+  uniqueAccounts: number;
+  resolvedFromRemote: number;
+  resolvedFromChain: number;
+  /** Which service answered: dedicated karma API or the shared OSINT one. */
+  karmaApiUrl: string;
+  /** Cold-start / wake-up time for the karma service, ms. */
+  apiWarmupMs: number;
+  apiWarmupOk: boolean;
+  durationMs: number;
+  startedAt: string;
+  finishedAt: string;
   tabs: TabUpdateResult[];
+}
+
+export type SyncPhase = "idle" | "auth" | "discovering" | "reading" | "resolving" | "writing" | "done";
+
+export interface KarmaSheetSyncState {
+  running: boolean;
+  phase: SyncPhase;
+  startedAt: string | null;
+  spreadsheetId: string | null;
+  tabsTotal: number;
+  tabsDone: number;
+  accountsTotal: number;
+  accountsDone: number;
+  lastRun: KarmaSheetRunSummary | null;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state
+// ---------------------------------------------------------------------------
+
+let running = false;
+let started = false;
+let current: KarmaSheetSyncState = {
+  running: false,
+  phase: "idle",
+  startedAt: null,
+  spreadsheetId: null,
+  tabsTotal: 0,
+  tabsDone: 0,
+  accountsTotal: 0,
+  accountsDone: 0,
+  lastRun: null,
+};
+
+let lastRunCache: KarmaSheetRunSummary | null = null;
+
+export function getKarmaSheetSyncState(): KarmaSheetSyncState {
+  return { ...current, lastRun: current.lastRun ?? lastRunCache };
+}
+
+// ---------------------------------------------------------------------------
+// Sheet IO
+// ---------------------------------------------------------------------------
+
+interface SheetTab {
+  title: string;
+  gid: number | null;
+  rowCount: number | null;
 }
 
 function colIndexToA1(idx: number): string {
@@ -38,213 +158,476 @@ function colIndexToA1(idx: number): string {
   return s;
 }
 
-function findHeaderCol(headers: string[], matchers: string[], exclude: string[] = []): number {
-  const lower = headers.map((h) => h.trim().toLowerCase());
-  // Exact match first
-  for (const m of matchers) {
-    const idx = lower.findIndex((h) => h === m && !exclude.some((ex) => h.includes(ex)));
-    if (idx !== -1) return idx;
+async function withSheets<T>(fn: (api: sheets_v4.Sheets) => Promise<T>): Promise<T> {
+  const auth = await getGoogleOAuthClient();
+  if (!auth) {
+    throw new Error(
+      "Google account is not connected. Connect it in Dashboard → Settings → Google, then re-run the sync.",
+    );
   }
-  // Substring match
-  for (const m of matchers) {
-    const idx = lower.findIndex((h) => h.includes(m) && !exclude.some((ex) => h.includes(ex)));
-    if (idx !== -1) return idx;
+  return fn(google.sheets({ version: "v4", auth }));
+}
+
+async function readTab(api: sheets_v4.Sheets, sheetId: string, title: string): Promise<unknown[][]> {
+  const range = `'${title.replace(/'/g, "''")}'!A1:ZZ`;
+  const res = await api.spreadsheets.values.get({
+    spreadsheetId: sheetId,
+    range,
+    majorDimension: "ROWS",
+    valueRenderOption: "UNFORMATTED_VALUE",
+  });
+  return (res.data.values ?? []) as unknown[][];
+}
+
+interface PendingWrite {
+  tab: string;
+  col: number;
+  firstRow: number;
+  lastRow: number;
+  values: unknown[];
+}
+
+async function flushWrites(api: sheets_v4.Sheets, sheetId: string, writes: PendingWrite[]): Promise<number> {
+  if (writes.length === 0) return 0;
+  let written = 0;
+  for (let i = 0; i < writes.length; i += MAX_WRITE_RANGES_PER_CALL) {
+    const chunk = writes.slice(i, i + MAX_WRITE_RANGES_PER_CALL);
+    await api.spreadsheets.values.batchUpdate({
+      spreadsheetId: sheetId,
+      requestBody: {
+        valueInputOption: "RAW",
+        data: chunk.map((w) => ({
+          range: `'${w.tab.replace(/'/g, "''")}'!${colIndexToA1(w.col)}${w.firstRow}:${colIndexToA1(w.col)}${w.lastRow}`,
+          values: w.values.map((v) => [v]),
+        })),
+      },
+    });
+    written += chunk.length;
   }
-  return -1;
+  return written;
+}
+
+// ---------------------------------------------------------------------------
+// Inspect (read-only structure dump)
+// ---------------------------------------------------------------------------
+
+export interface TabInspection {
+  tab: string;
+  gid: number | null;
+  totalRows: number;
+  detectedHeaderRow: number | null;
+  headers: string[];
+  mapping: TabColumnMap | null;
+  sampleUsernames: string[];
+  accountCount: number;
+  note?: string;
+}
+
+export interface SheetInspection {
+  ok: boolean;
+  error?: string;
+  spreadsheetId: string;
+  spreadsheetTitle?: string;
+  tabs: TabInspection[];
+}
+
+export async function inspectKarmaSheet(spreadsheetId?: string): Promise<SheetInspection> {
+  const sheetId = (spreadsheetId || process.env.KARMA_SPREADSHEET_ID || DEFAULT_KARMA_SHEET_ID).trim();
+  try {
+    return await withSheets(async (api) => {
+      const meta = await api.spreadsheets.get({
+        spreadsheetId: sheetId,
+        fields: "properties.title,sheets.properties(title,sheetId,gridProperties.rowCount)",
+      });
+      const tabsMeta: SheetTab[] = (meta.data.sheets ?? []).map((s) => ({
+        title: s.properties?.title ?? "",
+        gid: s.properties?.sheetId ?? null,
+        rowCount: s.properties?.gridProperties?.rowCount ?? null,
+      })).filter((t) => t.title);
+
+      const tabs: TabInspection[] = [];
+      for (const tab of tabsMeta) {
+        const rows = await readTab(api, sheetId, tab.title);
+        const header = detectHeader(rows);
+        if (!header) {
+          tabs.push({
+            tab: tab.title, gid: tab.gid, totalRows: rows.length,
+            detectedHeaderRow: null, headers: [], mapping: null,
+            sampleUsernames: [], accountCount: 0, note: "No header row detected",
+          });
+          continue;
+        }
+        const mapping = mapColumns(header, rows);
+        const names = new Set<string>();
+        if (mapping) {
+          for (let r = mapping.dataStart; r < rows.length; r++) {
+            const u = extractUsername(rows[r]?.[mapping.username]);
+            if (u) names.add(u.toLowerCase());
+          }
+        }
+        tabs.push({
+          tab: tab.title,
+          gid: tab.gid,
+          totalRows: rows.length,
+          detectedHeaderRow: header.row + 1,
+          headers: header.merged.filter((h) => h !== ""),
+          mapping: mapping ? { ...mapping } : null,
+          sampleUsernames: Array.from(names).slice(0, 8),
+          accountCount: names.size,
+          note: mapping ? undefined : "No username column or karma column recognised",
+        });
+      }
+
+      return {
+        ok: true,
+        spreadsheetId: sheetId,
+        spreadsheetTitle: meta.data.properties?.title ?? undefined,
+        tabs,
+      };
+    });
+  } catch (err) {
+    return { ok: false, error: (err as Error).message, spreadsheetId: sheetId, tabs: [] };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main sync
+// ---------------------------------------------------------------------------
+
+interface RowTarget {
+  tab: string;
+  rowNum: number; // 1-based sheet row
+}
+
+interface AccountRef {
+  display: string;
+  targets: RowTarget[];
 }
 
 export async function runKarmaSheetUpdate(spreadsheetId?: string): Promise<KarmaSheetRunSummary> {
+  const startedAt = new Date().toISOString();
   if (running) {
     return {
       ok: false,
-      error: "Karma sheet update is already running.",
-      tabsProcessed: 0,
-      totalUpdated: 0,
-      totalFailed: 0,
+      error: "Karma sheet sync is already running.",
+      spreadsheetId: spreadsheetId || DEFAULT_KARMA_SHEET_ID,
+      tabsProcessed: 0, totalUpdated: 0, totalFailed: 0, totalUnreachable: 0,
+      totalBanned: 0, totalDeleted: 0, uniqueAccounts: 0,
+      resolvedFromRemote: 0, resolvedFromChain: 0,
+      karmaApiUrl: process.env.KARMA_OSINT_URL || "unset", apiWarmupMs: 0, apiWarmupOk: false,
+      durationMs: 0, startedAt, finishedAt: new Date().toISOString(),
       tabs: [],
     };
   }
+
   running = true;
+  current = {
+    running: true,
+    phase: "auth",
+    startedAt,
+    spreadsheetId: spreadsheetId || null,
+    tabsTotal: 0,
+    tabsDone: 0,
+    accountsTotal: 0,
+    accountsDone: 0,
+    lastRun: lastRunCache,
+  };
+
+  const sheetId = (spreadsheetId || process.env.KARMA_SPREADSHEET_ID || DEFAULT_KARMA_SHEET_ID).trim();
 
   try {
-    const auth = await getGoogleOAuthClient();
-    if (!auth) {
-      return {
-        ok: false,
-        error: "Google OAuth is not connected in the dashboard.",
-        tabsProcessed: 0,
-        totalUpdated: 0,
-        totalFailed: 0,
-        tabs: [],
-      };
-    }
+    const summary = await withSheets(async (api) => {
+      current.phase = "discovering";
+      const meta = await api.spreadsheets.get({
+        spreadsheetId: sheetId,
+        fields: "properties.title,sheets.properties(title,sheetId,gridProperties.rowCount)",
+      });
+      const spreadsheetTitle = meta.data.properties?.title ?? sheetId;
+      const tabsMeta: SheetTab[] = (meta.data.sheets ?? [])
+        .map((s) => ({
+          title: s.properties?.title ?? "",
+          gid: s.properties?.sheetId ?? null,
+          rowCount: s.properties?.gridProperties?.rowCount ?? null,
+        }))
+        .filter((t) => Boolean(t.title));
+      current.tabsTotal = tabsMeta.length;
+      current.spreadsheetId = sheetId;
 
-    const sheetId = (spreadsheetId || process.env.KARMA_SPREADSHEET_ID || DEFAULT_KARMA_SHEET_ID).trim();
-    const sheetsApi = google.sheets({ version: "v4", auth });
+      current.phase = "reading";
+      interface TabWork {
+        tab: SheetTab;
+        rows: unknown[][];
+        header: DetectedHeader | null;
+        mapping: ColumnMap | null;
+      }
+      const work: TabWork[] = [];
+      for (const tab of tabsMeta) {
+        try {
+          const rows = await readTab(api, sheetId, tab.title);
+          const header = detectHeader(rows);
+          const mapping = header ? mapColumns(header, rows) : null;
+          work.push({ tab, rows, header, mapping });
+        } catch (err) {
+          logger.warn({ tab: tab.title, err: (err as Error).message }, "Karma sync: tab read failed");
+          work.push({ tab, rows: [], header: null, mapping: null });
+        }
+        current.tabsDone++;
+      }
 
-    const meta = await sheetsApi.spreadsheets.get({
-      spreadsheetId: sheetId,
-      fields: "properties.title,sheets.properties.title",
-    });
+      // ── Build the cross-tab account index ────────────────────────────────
+      const accounts = new Map<string, AccountRef>();
+      for (const w of work) {
+        if (!w.mapping) continue;
+        for (let r = w.mapping.dataStart; r < w.rows.length; r++) {
+          const display = extractUsername(w.rows[r]?.[w.mapping.username]);
+          if (!display) continue;
+          const key = display.toLowerCase();
+          const ref = accounts.get(key) ?? { display, targets: [] };
+          ref.targets.push({ tab: w.tab.title, rowNum: r + 1 });
+          accounts.set(key, ref);
+        }
+      }
+      current.accountsTotal = accounts.size;
 
-    const spreadsheetTitle = meta.data.properties?.title || sheetId;
-    const tabTitles = (meta.data.sheets || [])
-      .map((s) => s.properties?.title)
-      .filter((t): t is string => Boolean(t));
+      // ── Wake the dedicated karma service, then resolve each account once ──
+      current.phase = "resolving";
+      const warm = await warmUpKarmaApi();
+      if (!warm.ok) {
+        logger.warn(
+          { ms: warm.ms, status: warm.status },
+          "Karma sync: dedicated karma API did not answer /health — the run will use whatever fallback is configured",
+        );
+      } else if (warm.ms > 5_000) {
+        logger.info({ ms: warm.ms }, "Karma sync: karma API was cold, woke it before resolving");
+      }
 
-    const osintBase = (process.env.REDDIT_OSINT_URL || "https://redditapi-two.vercel.app").replace(/\/+$/, "");
-    const tabs: TabUpdateResult[] = [];
-    let totalUpdated = 0;
-    let totalFailed = 0;
+      const { results, stats } = await resolveKarma(Array.from(accounts.values()).map((a) => a.display), {
+        concurrency: Number(process.env.KARMA_SYNC_CONCURRENCY ?? 6),
+        perNameTimeoutMs: 35_000,
+        budgetMs: Number(process.env.KARMA_SYNC_BUDGET_MS ?? 20 * 60_000),
+      });
+      current.accountsDone = stats.unique;
 
-    for (const tab of tabTitles) {
-      try {
-        const rangeRes = await sheetsApi.spreadsheets.values.get({
-          spreadsheetId: sheetId,
-          range: `'${tab.replace(/'/g, "''")}'!A1:Z500`,
-        });
+      // ── Fan results back out to every row ────────────────────────────────
+      current.phase = "writing";
+      const nowStr = new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC";
+      const pending: PendingWrite[] = [];
+      const tabResults: TabUpdateResult[] = [];
 
-        const rows = (rangeRes.data.values || []) as string[][];
-        if (rows.length < 2) {
-          tabs.push({ tab, updated: 0, failed: 0, skippedReason: "No data rows" });
+      for (const w of work) {
+        const base: TabUpdateResult = {
+          tab: w.tab.title,
+          gid: w.tab.gid,
+          rows: Math.max(0, w.rows.length - (w.header ? w.header.dataStart : 1)),
+          accounts: 0,
+          updated: 0,
+          failed: 0,
+          unreachable: 0,
+          banned: 0,
+          deleted: 0,
+          written: 0,
+          headers: w.header?.merged.filter((h) => h !== ""),
+          mapping: w.mapping ? { ...w.mapping } : undefined,
+        };
+
+        if (!w.header) {
+          tabResults.push({ ...base, skippedReason: "No header row detected" });
+          continue;
+        }
+        if (!w.mapping) {
+          tabResults.push({
+            ...base,
+            skippedReason: "No Reddit username column (or no karma column) recognised",
+          });
           continue;
         }
 
-        const headers = rows[0].map((c) => String(c ?? "").trim());
-        const userCol = findHeaderCol(headers, ["reddit", "username", "account", "user", "profile", "link"]);
-        const totalCol = findHeaderCol(headers, ["total karma", "karma"], ["post", "link", "comment"]);
-        const postCol = findHeaderCol(headers, ["post karma", "link karma"]);
-        const commentCol = findHeaderCol(headers, ["comment karma"]);
-        const ageCol = findHeaderCol(headers, ["age", "days"]);
-        const statusCol = findHeaderCol(headers, ["status", "state"]);
-        const updatedCol = findHeaderCol(headers, ["updated", "last checked", "synced"]);
+        const m = w.mapping;
+        // col → row → value overrides
+        const colChanges = new Map<number, Map<number, unknown>>();
+        const put = (col: number, rowNum: number, value: unknown) => {
+          if (col < 0) return;
+          const bucket = colChanges.get(col) ?? new Map<number, unknown>();
+          bucket.set(rowNum, value);
+          colChanges.set(col, bucket);
+        };
 
-        if (userCol === -1) {
-          tabs.push({ tab, updated: 0, failed: 0, skippedReason: "No username column found", headers });
-          continue;
-        }
-        if (totalCol === -1 && postCol === -1 && commentCol === -1) {
-          tabs.push({ tab, updated: 0, failed: 0, skippedReason: "No karma column found", headers });
-          continue;
-        }
+        for (let r = m.dataStart; r < w.rows.length; r++) {
+          const display = extractUsername(w.rows[r]?.[m.username]);
+          if (!display) continue;
+          base.accounts++;
+          const outcome = results.get(display.toLowerCase());
+          if (!outcome) continue;
+          const rowNum = r + 1;
 
-        const targets: { rowNum: number; rawUser: string }[] = [];
-        for (let r = 1; r < rows.length; r++) {
-          const rawUser = String(rows[r]?.[userCol] ?? "").trim();
-          if (!rawUser) continue;
-          targets.push({ rowNum: r + 1, rawUser });
-        }
-
-        if (targets.length === 0) {
-          tabs.push({ tab, updated: 0, failed: 0, skippedReason: "No accounts listed" });
-          continue;
-        }
-
-        const updates: { range: string; values: (string | number)[][] }[] = [];
-        let tabUpdated = 0;
-        let tabFailed = 0;
-        const nowStr = new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC";
-        const quotedTab = `'${tab.replace(/'/g, "''")}'`;
-
-        for (let i = 0; i < targets.length; i += BATCH_SIZE) {
-          const chunk = targets.slice(i, i + BATCH_SIZE);
-          try {
-            const resp = await fetch(`${osintBase}/api/external/batch/karma`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ usernames: chunk.map((c) => c.rawUser) }),
-              signal: AbortSignal.timeout(25_000),
-            });
-            if (!resp.ok) {
-              tabFailed += chunk.length;
-              continue;
+          if (outcome.kind === "ok") {
+            const snap = outcome.snapshot;
+            if (snap.karmaVerified) {
+              put(m.totalKarma, rowNum, snap.totalKarma);
+              put(m.postKarma, rowNum, snap.postKarma);
+              put(m.commentKarma, rowNum, snap.commentKarma);
+              if (snap.ageDays > 0) put(m.accountAge, rowNum, snap.ageDays);
+              put(m.status, rowNum, "active");
+              base.updated++;
+            } else {
+              // Archive/RSS path: age is solid, karma is not. Never write a
+              // guessed karma value over a real one.
+              if (snap.ageDays > 0) put(m.accountAge, rowNum, snap.ageDays);
+              put(m.status, rowNum, "karma unverified");
+              base.failed++;
             }
-            const json = (await resp.json()) as {
-              results?: Record<string, { success?: boolean; data?: Record<string, any> | null }>;
-            };
-            const results = json.results || {};
-
-            for (const item of chunk) {
-              const entry = results[item.rawUser];
-              const d = entry?.data;
-              if (!d) {
-                tabFailed++;
-                continue;
-              }
-              if (totalCol !== -1 && d.total_karma !== undefined) {
-                updates.push({ range: `${quotedTab}!${colIndexToA1(totalCol)}${item.rowNum}`, values: [[d.total_karma]] });
-              }
-              if (postCol !== -1 && d.link_karma !== undefined) {
-                updates.push({ range: `${quotedTab}!${colIndexToA1(postCol)}${item.rowNum}`, values: [[d.link_karma]] });
-              }
-              if (commentCol !== -1 && d.comment_karma !== undefined) {
-                updates.push({ range: `${quotedTab}!${colIndexToA1(commentCol)}${item.rowNum}`, values: [[d.comment_karma]] });
-              }
-              if (ageCol !== -1 && d.account_age_days !== undefined) {
-                updates.push({ range: `${quotedTab}!${colIndexToA1(ageCol)}${item.rowNum}`, values: [[d.account_age_days]] });
-              }
-              if (statusCol !== -1 && d.status) {
-                updates.push({ range: `${quotedTab}!${colIndexToA1(statusCol)}${item.rowNum}`, values: [[d.status]] });
-              }
-              if (updatedCol !== -1) {
-                updates.push({ range: `${quotedTab}!${colIndexToA1(updatedCol)}${item.rowNum}`, values: [[nowStr]] });
-              }
-              tabUpdated++;
-            }
-          } catch (batchErr) {
-            logger.warn({ err: (batchErr as Error).message, tab }, "Karma batch fetch failed");
-            tabFailed += chunk.length;
+            put(m.updated, rowNum, nowStr);
+          } else if (outcome.kind === "banned") {
+            put(m.status, rowNum, "banned");
+            put(m.updated, rowNum, nowStr);
+            base.banned++;
+          } else if (outcome.kind === "deleted") {
+            put(m.status, rowNum, "deleted");
+            put(m.updated, rowNum, nowStr);
+            base.deleted++;
+          } else {
+            // Unreachable is a network fact, not an account fact. Leave karma
+            // and status alone so a dead proxy can't corrupt the sheet.
+            base.unreachable++;
           }
         }
 
-        if (updates.length > 0) {
-          await sheetsApi.spreadsheets.values.batchUpdate({
-            spreadsheetId: sheetId,
-            requestBody: {
-              valueInputOption: "USER_ENTERED",
-              data: updates,
-            },
-          });
+        // ── Materialise contiguous column spans ────────────────────────────
+        for (const [col, changes] of colChanges) {
+          const rowNums = Array.from(changes.keys()).sort((a, b) => a - b);
+          const first = rowNums[0]!;
+          const last = rowNums[rowNums.length - 1]!;
+          const values: unknown[] = [];
+          for (let rowNum = first; rowNum <= last; rowNum++) {
+            if (changes.has(rowNum)) {
+              values.push(changes.get(rowNum));
+            } else {
+              values.push(w.rows[rowNum - 1]?.[col] ?? "");
+            }
+          }
+          pending.push({ tab: w.tab.title, col, firstRow: first, lastRow: last, values });
         }
 
-        totalUpdated += tabUpdated;
-        totalFailed += tabFailed;
-        tabs.push({ tab, updated: tabUpdated, failed: tabFailed });
-      } catch (tabErr) {
-        logger.warn({ err: (tabErr as Error).message, tab }, "Failed updating karma for sheet tab");
-        tabs.push({ tab, updated: 0, failed: 0, skippedReason: (tabErr as Error).message });
+        tabResults.push(base);
       }
-    }
 
-    logger.info({ spreadsheetTitle, tabsProcessed: tabs.length, totalUpdated, totalFailed }, "Karma sheet auto-update complete");
-    return {
-      ok: true,
-      spreadsheetTitle,
-      tabsProcessed: tabs.length,
-      totalUpdated,
-      totalFailed,
-      tabs,
-    };
+      const writtenRanges = await flushWrites(api, sheetId, pending);
+      // Attribute written ranges back per tab (best effort, for reporting).
+      const writtenByTab = new Map<string, number>();
+      for (const p of pending) writtenByTab.set(p.tab, (writtenByTab.get(p.tab) ?? 0) + 1);
+      for (const t of tabResults) t.written = writtenByTab.get(t.tab) ?? 0;
+
+      const finishedAt = new Date().toISOString();
+      const summary: KarmaSheetRunSummary = {
+        ok: true,
+        spreadsheetId: sheetId,
+        spreadsheetTitle,
+        tabsProcessed: tabResults.length,
+        totalUpdated: tabResults.reduce((n, t) => n + t.updated, 0),
+        totalFailed: tabResults.reduce((n, t) => n + t.failed, 0),
+        totalUnreachable: tabResults.reduce((n, t) => n + t.unreachable, 0),
+        totalBanned: tabResults.reduce((n, t) => n + t.banned, 0),
+        totalDeleted: tabResults.reduce((n, t) => n + t.deleted, 0),
+        uniqueAccounts: stats.unique,
+        resolvedFromRemote: stats.fromRemote,
+        resolvedFromChain: stats.fromChain,
+        karmaApiUrl: process.env.KARMA_OSINT_URL || process.env.REDDIT_BULK_OSINT_URL || process.env.REDDIT_OSINT_URL || "default",
+        apiWarmupMs: warm.ms,
+        apiWarmupOk: warm.ok,
+        durationMs: Date.parse(finishedAt) - Date.parse(startedAt),
+        startedAt,
+        finishedAt,
+        tabs: tabResults,
+      };
+
+      logger.info(
+        {
+          spreadsheetTitle,
+          tabs: summary.tabsProcessed,
+          uniqueAccounts: summary.uniqueAccounts,
+          updated: summary.totalUpdated,
+          unreachable: summary.totalUnreachable,
+          banned: summary.totalBanned,
+          deleted: summary.totalDeleted,
+          writtenRanges,
+          durationMs: summary.durationMs,
+          remoteMode: stats.remoteMode,
+        },
+        "Karma sheet sync complete",
+      );
+      return summary;
+    });
+
+    lastRunCache = summary;
+    current.lastRun = summary;
+    current.phase = "done";
+    void persistLastRun(summary).catch(() => {});
+    return summary;
   } catch (err) {
+    const message = (err as Error).message || "Unknown error";
     logger.error({ err }, "runKarmaSheetUpdate failed");
-    return {
+    const summary: KarmaSheetRunSummary = {
       ok: false,
-      error: (err as Error).message,
-      tabsProcessed: 0,
-      totalUpdated: 0,
-      totalFailed: 0,
+      error: message,
+      spreadsheetId: sheetId,
+      tabsProcessed: 0, totalUpdated: 0, totalFailed: 0, totalUnreachable: 0,
+      totalBanned: 0, totalDeleted: 0, uniqueAccounts: 0,
+      resolvedFromRemote: 0, resolvedFromChain: 0,
+      karmaApiUrl: process.env.KARMA_OSINT_URL || "unset",
+      apiWarmupMs: 0,
+      apiWarmupOk: false,
+      durationMs: Date.now() - Date.parse(startedAt),
+      startedAt,
+      finishedAt: new Date().toISOString(),
       tabs: [],
     };
+    current.lastRun = summary;
+    current.phase = "done";
+    void persistLastRun(summary).catch(() => {});
+    return summary;
   } finally {
     running = false;
+    current.running = false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Last-run persistence (so the dashboard still shows it after a restart)
+// ---------------------------------------------------------------------------
+
+async function persistLastRun(summary: KarmaSheetRunSummary): Promise<void> {
+  await db.execute(
+    sql`INSERT INTO "system_settings" ("key", "value", "updated_at")
+        VALUES (${LAST_RUN_KEY}, ${JSON.stringify(summary)}::jsonb, NOW())
+        ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = NOW()`,
+  );
+}
+
+export async function getLastKarmaSheetRun(): Promise<KarmaSheetRunSummary | null> {
+  if (lastRunCache) return lastRunCache;
+  try {
+    const res = await db.execute<{ value: unknown }>(
+      sql`SELECT "value" FROM "system_settings" WHERE "key" = ${LAST_RUN_KEY} LIMIT 1`,
+    );
+    const value = res.rows[0]?.value;
+    if (value && typeof value === "object") {
+      lastRunCache = value as KarmaSheetRunSummary;
+      return lastRunCache;
+    }
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Karma sync: could not read last run");
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler
+// ---------------------------------------------------------------------------
 
 export function startKarmaSheetUpdater(): void {
   if (started) return;
   started = true;
 
-  // Initial sync 90s after boot, then every 6 hours
   setTimeout(() => {
     void runKarmaSheetUpdate();
   }, 90_000).unref();
@@ -253,5 +636,5 @@ export function startKarmaSheetUpdater(): void {
     void runKarmaSheetUpdate();
   }, UPDATE_INTERVAL_MS).unref();
 
-  logger.info({ intervalHours: UPDATE_INTERVAL_MS / 3600000 }, "Karma sheet auto-updater started");
+  logger.info({ intervalHours: UPDATE_INTERVAL_MS / 3_600_000 }, "Karma sheet auto-updater started");
 }

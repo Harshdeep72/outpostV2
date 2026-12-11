@@ -3787,6 +3787,112 @@ router.delete("/claim-blocks/:taskId/:discordId", requireAdminRole, async (req, 
   }
 });
 
+// ---------------------------------------------------------------------------
+// Karma sheet — read/sync endpoints for the worker karma workbook.
+//   GET  /admin/karma-sheet/state    → live progress + last run
+//   GET  /admin/karma-sheet/inspect  → detected structure per tab (read-only)
+//   POST /admin/karma-sheet/sync     → trigger a full sync
+// All three use the Google account connected in Dashboard → Settings.
+// ---------------------------------------------------------------------------
+router.get("/karma-sheet/state", requireAuth, async (_req, res) => {
+  try {
+    const { getKarmaSheetSyncState, getLastKarmaSheetRun } = await import("../bot/karmaSheetUpdater.js");
+    const state = getKarmaSheetSyncState();
+    if (!state.lastRun) state.lastRun = await getLastKarmaSheetRun();
+    res.json(state);
+  } catch (err: any) {
+    logger.error({ err }, "GET /admin/karma-sheet/state failed");
+    res.status(500).json({ error: err.message || "Failed to read karma sync state" });
+  }
+});
+
+// The karma sync runs on its own deployment so a 4 000-row workbook can never
+// starve the OSINT service the bot uses for live verification. This endpoint
+// proves the wiring end to end: service up, shared key accepted, Reddit
+// actually reachable through it.
+router.get("/karma-sheet/api-health", requireAuth, async (_req, res) => {
+  const url = (process.env.KARMA_OSINT_URL || process.env.REDDIT_BULK_OSINT_URL || "").replace(/\/+$/, "");
+  const key = process.env.KARMA_OSINT_KEY?.trim() || "";
+  if (!url) {
+    return res.status(500).json({ ok: false, error: "KARMA_OSINT_URL is not configured" });
+  }
+  const started = Date.now();
+  try {
+    const { fetch: undiciFetch } = await import("undici");
+    const healthRes = await undiciFetch(`${url}/health`, {
+      headers: key ? { "x-api-key": key } : {},
+      signal: AbortSignal.timeout(90_000), // Render free cold start
+    });
+    const health = (await healthRes.json().catch(() => null)) as any;
+    const healthMs = Date.now() - started;
+
+    // /health is never gated; batch/karma is. One cheap call proves the key.
+    const keyRes = await undiciFetch(`${url}/api/external/batch/karma`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(key ? { "x-api-key": key } : {}) },
+      body: JSON.stringify({ usernames: ["spez"] }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const keyBody = (await keyRes.json().catch(() => null)) as any;
+    const first = keyBody?.results ? Object.values(keyBody.results)[0] as any : null;
+
+    res.json({
+      ok: healthRes.ok && keyRes.status !== 401,
+      url,
+      keyConfigured: Boolean(key),
+      healthStatus: health?.status ?? null,
+      gatedService: health?.karma_gated ?? null,
+      redditReachable: health?.reddit_reachable ?? null,
+      sessionCookieSet: health?.session_cookie_set ?? null,
+      batchMax: health?.karma_batch_max ?? null,
+      batchConcurrency: health?.karma_batch_concurrency ?? null,
+      healthMs,
+      keyAccepted: keyRes.status !== 401,
+      sampleAnswered: Boolean(first?.success),
+      sampleMessage: first?.message ?? null,
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      ok: false,
+      url,
+      keyConfigured: Boolean(key),
+      error: err?.message || "karma API unreachable",
+      elapsedMs: Date.now() - started,
+    });
+  }
+});
+
+router.get("/karma-sheet/inspect", requireAuth, async (req, res) => {
+  try {
+    const { inspectKarmaSheet } = await import("../bot/karmaSheetUpdater.js");
+    const spreadsheetId = typeof req.query.spreadsheetId === "string" ? req.query.spreadsheetId : undefined;
+    const result = await inspectKarmaSheet(spreadsheetId);
+    res.status(result.ok ? 200 : 502).json(result);
+  } catch (err: any) {
+    logger.error({ err }, "GET /admin/karma-sheet/inspect failed");
+    res.status(500).json({ ok: false, error: err.message || "Inspect failed", tabs: [] });
+  }
+});
+
+router.post("/karma-sheet/sync", requireAuth, async (req, res) => {
+  try {
+    const { getKarmaSheetSyncState, runKarmaSheetUpdate } = await import("../bot/karmaSheetUpdater.js");
+    if (getKarmaSheetSyncState().running) {
+      res.status(409).json({ ok: false, error: "A karma sync is already running" });
+      return;
+    }
+    const spreadsheetId = typeof req.body?.spreadsheetId === "string" ? req.body.spreadsheetId : undefined;
+    // Fire and forget: a full workbook can take minutes. Poll /state for progress.
+    void runKarmaSheetUpdate(spreadsheetId).catch((err) =>
+      logger.error({ err }, "Background karma sync crashed"),
+    );
+    res.status(202).json({ ok: true, started: true, spreadsheetId: spreadsheetId ?? null });
+  } catch (err: any) {
+    logger.error({ err }, "POST /admin/karma-sheet/sync failed");
+    res.status(500).json({ ok: false, error: err.message || "Failed to start karma sync" });
+  }
+});
+
 // POST /admin/bulk-check-to-sheet
 router.post("/bulk-check-to-sheet", requireAuth, async (req, res) => {
   try {

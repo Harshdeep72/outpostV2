@@ -953,15 +953,26 @@ export async function handleUpdateKarmaCommand(interaction: ChatInputCommandInte
       const hdrs = t.headers?.length ? ` (headers: \`${t.headers.join("`, `")}\`)` : "";
       return `• **${t.tab}** — skipped: ${t.skippedReason}${hdrs}`;
     }
-    return `• **${t.tab}** — **${t.updated}** updated${t.failed ? `, ${t.failed} failed` : ""}`;
+    const extras = [
+      t.unreachable ? `${t.unreachable} unreachable` : "",
+      t.banned ? `${t.banned} banned` : "",
+      t.deleted ? `${t.deleted} deleted` : "",
+      t.failed ? `${t.failed} unverified` : "",
+    ].filter(Boolean).join(", ");
+    return `• **${t.tab}** — **${t.updated}** updated${extras ? `, ${extras}` : ""} · ${t.accounts} accounts`;
   });
 
-  const desc = lines.join("\n").slice(0, 3900) || "No tabs found.";
+  const desc = lines.join("\n").slice(0, 3600) || "No tabs found.";
   return interaction.editReply({
     embeds: [
       makeEmbed(COLORS.SUCCESS)
         .setTitle(`✅ Karma Updated — ${summary.spreadsheetTitle}`)
-        .setDescription(`**Total Updated:** ${summary.totalUpdated} · **Failed:** ${summary.totalFailed} · **Tabs:** ${summary.tabsProcessed}\n\n${desc}`),
+        .setDescription(
+          `**Unique accounts:** ${summary.uniqueAccounts} · **Updated:** ${summary.totalUpdated} · ` +
+            `**Unreachable:** ${summary.totalUnreachable} · **Banned:** ${summary.totalBanned} · ` +
+            `**Deleted:** ${summary.totalDeleted}\n**Tabs:** ${summary.tabsProcessed} · ` +
+            `**Took:** ${Math.round(summary.durationMs / 1000)}s\n\n${desc}`,
+        ),
     ],
   });
 }

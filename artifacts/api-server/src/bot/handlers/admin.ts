@@ -1418,7 +1418,7 @@ export async function handleProcessHolds(interaction: ChatInputCommandInteractio
       ``,
       `**24h Sweeper (Pending Review):**`,
       `• Backlog Decided: ${sweeperResult.decided}`,
-      `• Remaining in Backlog: ${sweeperResult.remainingCount}`,
+      `• Remaining in Backlog: ${sweeperResult.pendingTotal}`,
     ];
 
     await interaction.editReply({

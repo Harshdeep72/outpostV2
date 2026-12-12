@@ -78,6 +78,11 @@ function startRenderKeepAlive(): void {
   const targets = [
     "https://reddit-microtasks-bot.onrender.com/",
     "https://outpost-api-l9bm.onrender.com/api/health",
+    // Verification now goes through the karma service (the pool is what makes
+    // about.json answer 200). A sleeping free instance costs ~50 s of cold
+    // start, which is longer than Discord allows an interaction to sit, so it
+    // has to be kept awake like the rest.
+    "https://reddit-karma-api.onrender.com/health",
   ];
   setInterval(async () => {
     for (const url of targets) {

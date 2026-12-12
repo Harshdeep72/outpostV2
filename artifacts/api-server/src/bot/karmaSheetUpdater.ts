@@ -548,6 +548,282 @@ export async function inspectKarmaSheet(spreadsheetId?: string): Promise<SheetIn
 }
 
 // ---------------------------------------------------------------------------
+// Single-account lookup + row refresh
+// ---------------------------------------------------------------------------
+// The sync is a whole-workbook pass once a day, so "is this account actually
+// banned, and what is its karma right now?" had no answer between runs. These
+// two entry points are that answer:
+//
+//   lookupKarmaSheetAccount  → every row in the workbook that carries the name
+//                              (the sheet side of the answer)
+//   refreshKarmaSheetRow     → live re-resolve of one row + the same guarded
+//                              writes the daily sync would make
+//
+// Both share one cached read of the workbook (60 s), because a search box gets
+// typed into repeatedly and a full workbook read is 15 API calls.
+
+export interface SheetAccountMatch {
+  tab: string;
+  row: number;
+  rawUsername: string;
+  username: string;
+  totalKarma: unknown;
+  postKarma: unknown;
+  commentKarma: unknown;
+  accountAge: unknown;
+  status: unknown;
+  updated: unknown;
+}
+
+interface WorkbookTabSnapshot {
+  title: string;
+  rows: unknown[][];
+  map: ColumnMap | null;
+}
+
+interface WorkbookSnapshot {
+  at: number;
+  tabs: WorkbookTabSnapshot[];
+}
+
+let snapshotCache: WorkbookSnapshot | null = null;
+const SNAPSHOT_TTL_MS = 60_000;
+
+/** Drop the cached workbook read — call after any write, or when an operator
+ *  tells us they edited the sheet by hand. */
+export function invalidateKarmaSheetLookup(): void {
+  snapshotCache = null;
+}
+
+async function workbookSnapshot(api: sheets_v4.Sheets, sheetId: string): Promise<WorkbookSnapshot> {
+  if (snapshotCache && Date.now() - snapshotCache.at < SNAPSHOT_TTL_MS) return snapshotCache;
+  const meta = await api.spreadsheets.get({
+    spreadsheetId: sheetId,
+    fields: "sheets.properties(title)",
+  });
+  const tabs: WorkbookTabSnapshot[] = [];
+  for (const sheet of meta.data.sheets ?? []) {
+    const title = sheet.properties?.title ?? "";
+    if (!title) continue;
+    const rows = await readTab(api, sheetId, title);
+    const header = detectHeader(rows);
+    tabs.push({ title, rows, map: header ? mapColumns(header, rows) : null });
+  }
+  snapshotCache = { at: Date.now(), tabs };
+  return snapshotCache;
+}
+
+function karmaSheetId(explicit?: string): string {
+  return (explicit || process.env.KARMA_SPREADSHEET_ID || DEFAULT_KARMA_SHEET_ID).trim();
+}
+
+/** Normalise what an operator typed: `u/name`, a profile URL, or `name`. */
+function searchKey(raw: string): string {
+  const extracted = extractUsername(raw);
+  if (extracted) return extracted.toLowerCase();
+  return raw.trim().replace(/^\/?u\//i, "").replace(/\/+$/, "").toLowerCase();
+}
+
+export async function lookupKarmaSheetAccount(
+  query: string,
+  spreadsheetId?: string,
+): Promise<{ ok: boolean; error?: string; key: string; matches: SheetAccountMatch[]; sheetAgeSecs?: number }> {
+  const key = searchKey(String(query ?? ""));
+  if (key.length < 2) {
+    return { ok: false, error: "Type at least two characters of the Reddit username.", key, matches: [] };
+  }
+  const sheetId = karmaSheetId(spreadsheetId);
+  try {
+    const snapshot = await withSheets((api) => workbookSnapshot(api, sheetId));
+    const matches: SheetAccountMatch[] = [];
+    const loose = String(query ?? "").trim().toLowerCase();
+    for (const tab of snapshot.tabs) {
+      const m = tab.map;
+      if (!m) continue; // Gmails / Summary / Proxies have no username+karma pair
+      for (let r = m.dataStart; r < tab.rows.length; r++) {
+        const row = tab.rows[r] ?? [];
+        const rawCell = row[m.username];
+        const name = extractUsername(rawCell);
+        if (!name) continue;
+        const nameKey = name.toLowerCase();
+        const looseHit = loose.length >= 3 && String(rawCell ?? "").toLowerCase().includes(loose);
+        if (nameKey !== key && !looseHit) continue;
+        matches.push({
+          tab: tab.title,
+          row: r + 1,
+          rawUsername: String(rawCell ?? ""),
+          username: name,
+          totalKarma: m.totalKarma >= 0 ? row[m.totalKarma] : null,
+          postKarma: m.postKarma >= 0 ? row[m.postKarma] : null,
+          commentKarma: m.commentKarma >= 0 ? row[m.commentKarma] : null,
+          accountAge: m.accountAge >= 0 ? row[m.accountAge] : null,
+          status: m.status >= 0 ? row[m.status] : null,
+          updated: m.updated >= 0 ? row[m.updated] : null,
+        });
+        if (matches.length >= 40) break;
+      }
+      if (matches.length >= 40) break;
+    }
+    // Exact rows first: an operator searching `name` wants `name`, not the row
+    // that merely contains it.
+    matches.sort((a, b) => {
+      const ax = a.username.toLowerCase() === key ? 0 : 1;
+      const bx = b.username.toLowerCase() === key ? 0 : 1;
+      return ax - bx || a.tab.localeCompare(b.tab) || a.row - b.row;
+    });
+    return { ok: true, key, matches, sheetAgeSecs: Math.max(0, Math.round((Date.now() - snapshot.at) / 1000)) };
+  } catch (err) {
+    return { ok: false, error: explainSheetsError(err), key, matches: [] };
+  }
+}
+
+export interface RowRefreshResult {
+  ok: boolean;
+  error?: string;
+  tab: string;
+  row: number;
+  username: string | null;
+  live?: {
+    kind: "ok" | "banned" | "deleted" | "unreachable";
+    totalKarma?: number;
+    postKarma?: number;
+    commentKarma?: number;
+    ageDays?: number;
+    karmaVerified?: boolean;
+    detail?: string;
+  };
+  changed: Array<{ column: string; from: unknown; to: unknown }>;
+  skipped: Array<{ column: string; reason: string }>;
+}
+
+/**
+ * Re-resolve ONE row and write it exactly the way the daily sync would.
+ *
+ * Same guards as the sweep: a formula cell is the operator's and is never
+ * overwritten, karma is only written when the resolver actually read Reddit
+ * (`karmaVerified`), and a status is only written when the tab's own dropdown
+ * carries that chip. `unreachable` writes nothing at all — a dead session is
+ * not an account fact.
+ */
+export async function refreshKarmaSheetRow(
+  tabTitle: string,
+  rowNumber: number,
+  spreadsheetId?: string,
+): Promise<RowRefreshResult> {
+  const sheetId = karmaSheetId(spreadsheetId);
+  const row = Math.trunc(Number(rowNumber));
+  const base: RowRefreshResult = { ok: false, tab: tabTitle, row, username: null, changed: [], skipped: [] };
+  if (!tabTitle || !Number.isFinite(row) || row < 2) {
+    return { ...base, error: "A tab and a data row number (2 or higher) are required." };
+  }
+  try {
+    return await withSheets(async (api) => {
+      const rows = await readTab(api, sheetId, tabTitle);
+      const header = detectHeader(rows);
+      if (!header) return { ...base, error: `No header row detected on "${tabTitle}".` };
+      const m = mapColumns(header, rows);
+      if (!m) return { ...base, error: `No username/karma columns recognised on "${tabTitle}".` };
+      const rowArr = rows[row - 1] ?? [];
+      const username = extractUsername(rowArr[m.username]);
+      if (!username) return { ...base, error: `Row ${row} of "${tabTitle}" does not hold a Reddit username.` };
+
+      const { results } = await resolveKarma([username], { remote: "auto" });
+      const outcome = results.get(username.toLowerCase()) ?? { kind: "unreachable" as const, detail: "no outcome" };
+
+      const live: RowRefreshResult["live"] = { kind: outcome.kind };
+      if (outcome.kind === "ok") {
+        live.totalKarma = outcome.snapshot.totalKarma;
+        live.postKarma = outcome.snapshot.postKarma;
+        live.commentKarma = outcome.snapshot.commentKarma;
+        live.ageDays = outcome.snapshot.ageDays;
+        live.karmaVerified = outcome.snapshot.karmaVerified;
+      } else {
+        live.detail = outcome.detail;
+      }
+
+      // What would we write?
+      const nowStr = new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC";
+      const planned: Array<{ col: number; column: string; value: unknown }> = [];
+      const plan = (col: number, column: string, value: unknown) => {
+        if (col < 0) return;
+        planned.push({ col, column, value });
+      };
+
+      if (outcome.kind === "ok") {
+        const snap = outcome.snapshot;
+        if (snap.karmaVerified) {
+          plan(m.totalKarma, "totalKarma", snap.totalKarma);
+          plan(m.postKarma, "postKarma", snap.postKarma);
+          plan(m.commentKarma, "commentKarma", snap.commentKarma);
+        }
+        if (snap.ageDays > 0) plan(m.accountAge, "accountAge", snap.ageDays);
+        plan(m.updated, "updated", nowStr);
+      } else if (outcome.kind === "banned" || outcome.kind === "deleted") {
+        const kind = outcome.kind;
+        const tabOptions = (await readTabStatusOptions(api, sheetId)).get(tabTitle) ?? null;
+        const vocabulary = await readStatusVocabulary(api, sheetId, []);
+        const label = statusLabel(vocabulary, kind);
+        if (tabOptions && !tabOptions.some((o) => o.toLowerCase() === label.toLowerCase())) {
+          base.skipped.push({ column: "status", reason: `"${tabTitle}" has no "${label}" chip` });
+        } else {
+          plan(m.status, "status", label);
+        }
+        plan(m.updated, "updated", nowStr);
+      }
+
+      if (planned.length === 0) {
+        return { ...base, ok: true, username, live };
+      }
+
+      // Formula guard for exactly the cells in play.
+      const ranges = planned.map((p) => `'${tabTitle.replace(/'/g, "''")}'!${colIndexToA1(p.col)}${row}`);
+      const formulaResp = await api.spreadsheets.values.batchGet({
+        spreadsheetId: sheetId,
+        ranges,
+        valueRenderOption: "FORMULA",
+      });
+      const formulaValues = formulaResp.data.valueRanges ?? [];
+
+      const writes: Array<{ p: (typeof planned)[number]; value: unknown }> = [];
+      planned.forEach((p, i) => {
+        const raw = formulaValues[i]?.values?.[0]?.[0];
+        if (String(raw ?? "").trimStart().startsWith("=")) {
+          base.skipped.push({ column: p.column, reason: "formula cell — left to the operator" });
+          return;
+        }
+        writes.push({ p, value: p.value });
+      });
+      if (writes.length === 0) {
+        return { ...base, ok: true, username, live };
+      }
+
+      await api.spreadsheets.values.batchUpdate({
+        spreadsheetId: sheetId,
+        requestBody: {
+          valueInputOption: "RAW",
+          data: writes.map((w) => ({
+            range: `'${tabTitle.replace(/'/g, "''")}'!${colIndexToA1(w.p.col)}${row}`,
+            values: [[w.value]],
+          })),
+        },
+      });
+      invalidateKarmaSheetLookup();
+
+      for (const w of writes) {
+        base.changed.push({
+          column: w.p.column,
+          from: rowArr[w.p.col] ?? null,
+          to: w.value,
+        });
+      }
+      return { ...base, ok: true, username, live };
+    });
+  } catch (err) {
+    return { ...base, error: explainSheetsError(err, tabTitle) };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Main sync
 // ---------------------------------------------------------------------------
 

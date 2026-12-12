@@ -3829,6 +3829,47 @@ router.get("/karma-sheet/state", requireAuthOrServiceKey, async (_req, res) => {
   }
 });
 
+// GET /admin/karma-sheet/lookup?username=X
+// Every row in the workbook that carries a username. The dashboard's search box
+// calls this through the karma API so an operator can answer "what does the
+// sheet say about this account?" between daily sweeps.
+router.get("/karma-sheet/lookup", requireAuthOrServiceKey, async (req, res) => {
+  try {
+    const username = String((req.query as any)?.username ?? "").trim();
+    if (!username) {
+      res.status(400).json({ ok: false, error: "username query parameter is required" });
+      return;
+    }
+    const { lookupKarmaSheetAccount } = await import("../bot/karmaSheetUpdater.js");
+    const result = await lookupKarmaSheetAccount(username);
+    res.status(result.ok ? 200 : 500).json(result);
+  } catch (err: any) {
+    logger.error({ err }, "GET /admin/karma-sheet/lookup failed");
+    res.status(500).json({ ok: false, error: err.message || "Lookup failed" });
+  }
+});
+
+// POST /admin/karma-sheet/refresh-row  { tab, row }
+// Re-resolve one row live and write it with the sync's own guards (formula
+// cells skipped, karma only when actually verified, status only if the tab's
+// dropdown has the chip).
+router.post("/karma-sheet/refresh-row", requireAuthOrServiceKey, async (req, res) => {
+  try {
+    const tab = String(req.body?.tab ?? "").trim();
+    const row = Number(req.body?.row);
+    if (!tab || !Number.isFinite(row)) {
+      res.status(400).json({ ok: false, error: "tab and row are required" });
+      return;
+    }
+    const { refreshKarmaSheetRow } = await import("../bot/karmaSheetUpdater.js");
+    const result = await refreshKarmaSheetRow(tab, row);
+    res.status(result.ok ? 200 : 500).json(result);
+  } catch (err: any) {
+    logger.error({ err }, "POST /admin/karma-sheet/refresh-row failed");
+    res.status(500).json({ ok: false, error: err.message || "Refresh failed" });
+  }
+});
+
 // The karma sync runs on its own deployment so a 4 000-row workbook can never
 // starve the OSINT service the bot uses for live verification. This endpoint
 // proves the wiring end to end: service up, shared key accepted, Reddit

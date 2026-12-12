@@ -421,13 +421,39 @@ The racing mode fires 3 proxy requests + 1 direct connection simultaneously and 
 
 Keeps every worker tab of the karma workbook (`KARMA_SPREADSHEET_ID`, one tab per worker) current.
 
-### Why it runs on its own service
-A workbook with a few thousand accounts is thousands of Reddit profile reads. Running that against `REDDIT_OSINT_URL` would starve the priority semaphore the bot uses for live task verification, so the sync targets its own deployment of the `redditapi` service:
+### Three APIs, three hosts
+One `redditapi` codebase, deployed three times, because the three workloads have
+different shapes: a single profile lookup must answer in under a second, a bulk
+list is a long parallel sweep, and a workbook pass is 1 380 accounts in two
+minutes.
 
-| Variable | Meaning |
+| Role | URL | Host | Why here |
+|---|---|---|---|
+| **Bot verification** | `https://redditapi-two.vercel.app` | Vercel (project `redditapi`) | Per-interaction lookup; Vercel never sleeps, so Discord gets an answer in ~0.5 s |
+| **Bulk checker** | `https://reddit-bulk-api.vercel.app` | Vercel (project `reddit-bulk-api`) | Admin bulk sweeps; parallel connects, no cold start |
+| **Karma sheet sync** | `https://reddit-karma-api.onrender.com` | Render (free) | 1 380 accounts per pass; needs a long-lived process, not a 60 s function |
+
+All three bake the same `cookies_pool.json.gz` (1 603 verified sessions) into the
+image and run with `PROXY_ENABLED=false`, so none of them needs a proxy.
+
+**The Render rule that forces this split:** a workspace gets **750 free
+instance-hours per month**, and one service kept awake around the clock already
+uses ~744 of them. Two awake free services run out mid-month and Render suspends
+*every* free web service until the 1st. So `outpost-api` is the only Render
+service kept warm (4-minute self-ping); the karma service is allowed to sleep and
+pays a ~60 s wake inside the sync's warmup step, once a day. Vercel has no such
+hour budget, which is why verification and bulk checking live there.
+
+Vercel deployments are pushed from this machine with a Personal Access Token
+(`npx vercel deploy --prod --token …`); the projects are **not** git-linked, so a
+GitHub push does not redeploy them.
+
+| Variable (on outpost-api) | Meaning |
 |---|---|
-| `KARMA_OSINT_URL` | `https://reddit-karma-api.onrender.com` (own Render service) |
-| `KARMA_OSINT_KEY` | Shared secret; matches `KARMA_API_KEY` on that service and is sent as `x-api-key` |
+| `REDDIT_OSINT_URL` | `https://redditapi-two.vercel.app` — bot verification |
+| `REDDIT_BULK_OSINT_URL` | `https://reddit-bulk-api.vercel.app` — admin bulk checks |
+| `KARMA_OSINT_URL` | `https://reddit-karma-api.onrender.com` (this section) |
+| `KARMA_OSINT_KEY` | Shared secret; matches `KARMA_API_KEY` on the service, sent as `x-api-key` |
 | `KARMA_BATCH_CHUNK` | Names per `POST /api/external/batch/karma` (service caps at `KARMA_BATCH_MAX`) |
 | `KARMA_SYNC_CONCURRENCY` | Simultaneous local-chain lookups |
 | `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |

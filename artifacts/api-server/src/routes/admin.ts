@@ -3916,6 +3916,33 @@ router.post("/karma-sheet/sync", requireAuthOrServiceKey, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// POST /admin/payouts/run  → run the weekly payout sweep now
+// ---------------------------------------------------------------------------
+// The payout sweep can only run where the Discord gateway client is live and
+// Postgres is reachable, which is the deployed service — not an operator box,
+// not a cron container. An operator reprocessing a bad batch has to revert the
+// withdrawals, purge the stale cards and ask for the batch again; this is the
+// "ask for the batch again" half. `force` skips the day-of-week check and the
+// weekly claim, exactly like the admin Discord command does.
+router.post("/payouts/run", requireAuthOrServiceKey, async (req, res) => {
+  try {
+    const { runWeeklyPayouts } = await import("../bot/handlers/weeklyPayouts.js");
+    const guild = getPrimaryGuild();
+    if (!guild) {
+      res.status(503).json({ ok: false, error: "Discord client is not ready; try again once the bot is connected" });
+      return;
+    }
+    const force = req.body?.force !== false;
+    logger.warn({ force, actor: "service-key" }, "Manual payout run requested over HTTP");
+    const result = await runWeeklyPayouts(guild, force);
+    res.json({ ok: true, force, ...result });
+  } catch (err: any) {
+    logger.error({ err }, "POST /admin/payouts/run failed");
+    res.status(500).json({ ok: false, error: err.message || "Payout run failed" });
+  }
+});
+
 // POST /admin/bulk-check-to-sheet
 router.post("/bulk-check-to-sheet", requireAuth, async (req, res) => {
   try {

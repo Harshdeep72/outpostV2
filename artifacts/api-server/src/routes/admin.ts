@@ -3849,20 +3849,23 @@ router.get("/karma-sheet/lookup", requireAuthOrServiceKey, async (req, res) => {
   }
 });
 
-// POST /admin/karma-sheet/refresh-row  { tab, row }
+// POST /admin/karma-sheet/refresh-row  { tab, row, clearStatus? }
 // Re-resolve one row live and write it with the sync's own guards (formula
 // cells skipped, karma only when actually verified, status only if the tab's
-// dropdown has the chip).
+// dropdown has the chip). `clearStatus: true` additionally clears a stored
+// Banned/Deleted when Reddit says the account is active — opt-in, because a
+// sheet 'Banned' can be a subreddit ban rather than a Reddit suspension.
 router.post("/karma-sheet/refresh-row", requireAuthOrServiceKey, async (req, res) => {
   try {
     const tab = String(req.body?.tab ?? "").trim();
     const row = Number(req.body?.row);
+    const clearStaleStatus = req.body?.clearStatus === true;
     if (!tab || !Number.isFinite(row)) {
       res.status(400).json({ ok: false, error: "tab and row are required" });
       return;
     }
     const { refreshKarmaSheetRow } = await import("../bot/karmaSheetUpdater.js");
-    const result = await refreshKarmaSheetRow(tab, row);
+    const result = await refreshKarmaSheetRow(tab, row, { clearStaleStatus });
     res.status(result.ok ? 200 : 500).json(result);
   } catch (err: any) {
     logger.error({ err }, "POST /admin/karma-sheet/refresh-row failed");

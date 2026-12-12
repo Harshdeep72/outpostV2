@@ -705,11 +705,27 @@ export interface RowRefreshResult {
  * carries that chip. `unreachable` writes nothing at all — a dead session is
  * not an account fact.
  */
+export interface RowRefreshOptions {
+  /**
+   * Clear a stored `Banned`/`Deleted` when Reddit says the account is active.
+   *
+   * Off by default, deliberately. A `Banned` chip in the sheet is not always a
+   * Reddit suspension — an operator also marks an account banned from the subs
+   * it was warming in, and clearing that would delete real operator knowledge.
+   * So a plain refresh never touches a status; the dashboard offers the clear
+   * as its own button, with the live read in front of the person clicking it.
+   */
+  clearStaleStatus?: boolean;
+  spreadsheetId?: string;
+}
+
 export async function refreshKarmaSheetRow(
   tabTitle: string,
   rowNumber: number,
-  spreadsheetId?: string,
+  opts: RowRefreshOptions = {},
 ): Promise<RowRefreshResult> {
+  const spreadsheetId = opts.spreadsheetId;
+  const clearStaleStatus = opts.clearStaleStatus === true;
   const sheetId = karmaSheetId(spreadsheetId);
   const row = Math.trunc(Number(rowNumber));
   const base: RowRefreshResult = { ok: false, tab: tabTitle, row, username: null, changed: [], skipped: [] };
@@ -749,6 +765,8 @@ export async function refreshKarmaSheetRow(
         planned.push({ col, column, value });
       };
 
+      const storedStatus = m.status >= 0 ? String(rowArr[m.status] ?? "").trim() : "";
+
       if (outcome.kind === "ok") {
         const snap = outcome.snapshot;
         if (snap.karmaVerified) {
@@ -757,6 +775,18 @@ export async function refreshKarmaSheetRow(
           plan(m.commentKarma, "commentKarma", snap.commentKarma);
         }
         if (snap.ageDays > 0) plan(m.accountAge, "accountAge", snap.ageDays);
+        // A stored ban on a live account is the single most common "wrong row"
+        // report. Only cleared on an explicit request.
+        if (m.status >= 0 && /^(banned|deleted)$/i.test(storedStatus)) {
+          if (clearStaleStatus) {
+            plan(m.status, "status", "");
+          } else {
+            base.skipped.push({
+              column: "status",
+              reason: `sheet says "${storedStatus}", Reddit says active — left alone; use "Clear status" if it is wrong`,
+            });
+          }
+        }
         plan(m.updated, "updated", nowStr);
       } else if (outcome.kind === "banned" || outcome.kind === "deleted") {
         const kind = outcome.kind;
@@ -789,6 +819,12 @@ export async function refreshKarmaSheetRow(
         const raw = formulaValues[i]?.values?.[0]?.[0];
         if (String(raw ?? "").trimStart().startsWith("=")) {
           base.skipped.push({ column: p.column, reason: "formula cell — left to the operator" });
+          return;
+        }
+        // No-op guard: "wrote 3 where 3 already was" is not a fix, and seeing it
+        // in the changed list is how an operator concludes the button is broken.
+        if (p.column !== "updated" && String(raw ?? "").trim() === String(p.value ?? "").trim()) {
+          base.skipped.push({ column: p.column, reason: "already up to date" });
           return;
         }
         writes.push({ p, value: p.value });

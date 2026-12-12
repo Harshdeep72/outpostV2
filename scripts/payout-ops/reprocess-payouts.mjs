@@ -202,11 +202,20 @@ async function phasePurge(rows) {
 
   let deleted = 0, failed = 0;
   for (const id of ids) {
-    const r = await discord("DELETE", `/channels/${WITHDRAWAL_LOG_CHANNEL_ID}/messages/${id}`);
-    if (r.ok || r.status === 404) { deleted++; continue; }   // 404 = already gone
-    failed++;
-    console.log(`  ! ${id} → ${r.status} ${r.body}`);
-    if (r.status === 429) await new Promise((s) => setTimeout(s, 3000));
+    // A single delete per card trips the bucket on a 17-card purge; retry the
+    // 429 instead of counting it failed and leaving an orphan card behind.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const r = await discord("DELETE", `/channels/${WITHDRAWAL_LOG_CHANNEL_ID}/messages/${id}`);
+      if (r.ok || r.status === 404) { deleted++; break; }   // 404 = already gone
+      if (r.status === 429) {
+        const wait = (JSON.parse(r.body)?.retry_after ?? 1) * 1000;
+        await new Promise((s) => setTimeout(s, wait + 250));
+        continue;
+      }
+      failed++;
+      console.log(`  ! ${id} → ${r.status} ${r.body}`);
+      break;
+    }
   }
   console.log(`  deleted ${deleted}, failed ${failed}`);
   return { deleted, failed };

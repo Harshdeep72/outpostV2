@@ -431,7 +431,7 @@ A workbook with a few thousand accounts is thousands of Reddit profile reads. Ru
 | `KARMA_BATCH_CHUNK` | Names per `POST /api/external/batch/karma` (service caps at `KARMA_BATCH_MAX`) |
 | `KARMA_SYNC_CONCURRENCY` | Simultaneous local-chain lookups |
 | `KARMA_SYNC_BUDGET_MS` | Wall-clock budget for the resolve phase |
-| `KARMA_SYNC_INTERVAL_MINUTES` | Scheduler interval (default 20, live 15) |
+| `KARMA_SYNC_INTERVAL_MINUTES` | Scheduler interval. Live `1440` — one full sweep a day; the clamp floor is 5 |
 
 ### Sessions come from a pool, not from one cookie
 The service never depends on a single `reddit_session`. It rotates a **pool of
@@ -483,6 +483,30 @@ Measured: **1 367 accounts in 185 s** — 891 active with live karma, 458 banned
 the admin re-enables the HTML path, but it is no longer what makes this work. If
 `pool_live` ever hits 0, rebuild the pool — do not go hunting for one cookie.
 
+### Dashboard
+`https://reddit-karma-api.onrender.com/dashboard` — one HTML file served by the
+karma service itself, no build step, no separate deploy. The `x-api-key` is typed
+once and kept in `localStorage`; every panel is one key-gated call to
+`GET /api/external/stats`.
+
+| Panel | Source |
+|---|---|
+| accounts / success / banned / deleted / failed **today** | `metrics.days[]` bucketed in UTC |
+| latency, throttle latch, last batch | `metrics` |
+| pool live / benched / retired, bench + retire events | `pool` + `metrics.pool_*_events` |
+| session (pool counts), proxies, provider error | `session`, `proxies`, `karma` |
+| **last sheet sync** — per tab updated / banned / deleted / formulas kept | outpost `GET /api/admin/karma-sheet/state`, read server-side with `KARMA_SHEET_STATE_URL` + `KARMA_SHEET_STATE_KEY`, cached 60 s |
+
+Counters are **in memory** and reset on every deploy, so they describe the build
+that is running, not all time — the footer prints the start time. The sheet-sync
+panel is the durable half: it comes from outpost and survives every restart. If
+outpost is asleep the panel serves the last good read with `stale: true` and the
+cache age instead of blanking.
+
+The dashboard never sees outpost's key: the karma service fetches it server-side.
+A browser cannot call outpost cross-origin anyway, which is why `/stats` proxies
+the panel rather than letting the page call two hosts.
+
 ### The pace is learned, not configured
 Reddit's anonymous allowance cannot be stated in advance — it depends on the IP's
 history and on whether the session is authenticated. So the gap between profile
@@ -505,12 +529,14 @@ ended with half the workbook unresolved. So:
   returns `throttled: true` instead of spending the budget on refusals.
 - the sync resolves a **slice** (`KARMA_SYNC_SLICE`, default 250) starting at a
   cursor persisted in `system_settings.karma_sheet_cursor`, then advances and
-  wraps. Runs are scheduled in minutes (`KARMA_SYNC_INTERVAL_MINUTES`, default
-  20), so the whole workbook is covered across ~6 short runs instead of one
-  40-minute one, and karma stays fresh within ~2 h.
+  wraps. Live `KARMA_SYNC_SLICE=1400` covers every tab (1 380 accounts) in one
+  pass, and `KARMA_SYNC_INTERVAL_MINUTES=1440` makes that pass **daily** — the
+  whole workbook is rewritten once a day at ~2.6 min per sweep.
 
 At 1 500 ms per load a 250-account slice takes ~6.5 min, well inside the
-20-minute budget and the free instance's patience.
+20-minute budget and the free instance's patience. The daily sweep stays up
+because `index.ts` keeps its own instance awake with a 4-minute self-ping
+(`startRenderKeepAlive`); a sleeping free instance would never fire the timer.
 
 ### Write access is required, read access is not enough
 The Google account connected in Dashboard → Settings must be an **Editor** on
@@ -553,6 +579,20 @@ Two rules keep the workbook looking hand-maintained:
 Both counters come back on `/api/admin/karma-sheet/state` under `lastRun`, so a
 run that writes 891 karma cells, keeps 711 formulas and skips 0 statuses is
 self-explanatory.
+
+### Repairing the workbook: never band a Table's range
+A tab's header colour and alternating rows belong to its **Table**
+(`tables[].rowsProperties`), not to cell fills or `bandedRanges`. Calling
+`addBanding` on a range a Table already owns **dissolves the Table**, which takes
+the dropdown, the filter, the header colour and the banding with it — the exact
+loss that had to be rebuilt by hand once. Repair order is therefore:
+
+1. `addConditionalFormatRule` for anything that tints text (chips, `Banned`,
+   `Karma > 30`) — chip colours themselves are a dropdown-option property and can
+   only be set in the Sheets UI, not through the API.
+2. `addTable` with `name`, `columnProperties[].dataValidationRule` and
+   `rowsProperties` when a Table is genuinely missing.
+3. `addBanding` **only** on a range that owns no Table.
 
 ### Outcomes
 | Outcome | Sheet effect |

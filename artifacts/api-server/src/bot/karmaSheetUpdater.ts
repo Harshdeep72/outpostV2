@@ -653,12 +653,12 @@ export async function lookupKarmaSheetAccount(
           row: r + 1,
           rawUsername: String(rawCell ?? ""),
           username: name,
-          totalKarma: m.totalKarma >= 0 ? row[m.totalKarma] : null,
-          postKarma: m.postKarma >= 0 ? row[m.postKarma] : null,
-          commentKarma: m.commentKarma >= 0 ? row[m.commentKarma] : null,
-          accountAge: m.accountAge >= 0 ? row[m.accountAge] : null,
-          status: m.status >= 0 ? row[m.status] : null,
-          updated: m.updated >= 0 ? row[m.updated] : null,
+          totalKarma: m.totalKarma >= 0 ? (row[m.totalKarma] ?? null) : null,
+          postKarma: m.postKarma >= 0 ? (row[m.postKarma] ?? null) : null,
+          commentKarma: m.commentKarma >= 0 ? (row[m.commentKarma] ?? null) : null,
+          accountAge: m.accountAge >= 0 ? (row[m.accountAge] ?? null) : null,
+          status: m.status >= 0 ? (row[m.status] ?? null) : null,
+          updated: m.updated >= 0 ? (row[m.updated] ?? null) : null,
         });
         if (matches.length >= 40) break;
       }

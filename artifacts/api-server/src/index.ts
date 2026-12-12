@@ -78,11 +78,11 @@ function startRenderKeepAlive(): void {
   const targets = [
     "https://reddit-microtasks-bot.onrender.com/",
     "https://outpost-api-l9bm.onrender.com/api/health",
-    // Verification now goes through the karma service (the pool is what makes
-    // about.json answer 200). A sleeping free instance costs ~50 s of cold
-    // start, which is longer than Discord allows an interaction to sit, so it
-    // has to be kept awake like the rest.
-    "https://reddit-karma-api.onrender.com/health",
+    // The karma service is deliberately NOT here. Render gives a workspace
+    // 750 free instance-hours a month, and one always-on service already uses
+    // ~744 of them: waking a second one kills every free service mid-month.
+    // Its daily sweep pays the ~60 s wake once (the sync's warmup step), then
+    // it spins back down. Verification lives on Vercel, which never sleeps.
   ];
   setInterval(async () => {
     for (const url of targets) {

@@ -77,7 +77,7 @@ function startRenderKeepAlive(): void {
   const PING_INTERVAL = 4 * 60 * 1000; // 4 minutes (Render sleeps at 15m)
   const targets = [
     "https://reddit-microtasks-bot.onrender.com/",
-    "https://outpost-api-l9bm.onrender.com/api/health",
+    "https://outpost-api-n6bf.onrender.com/api/health",
     // The karma service is deliberately NOT here. Render gives a workspace
     // 750 free instance-hours a month, and one always-on service already uses
     // ~744 of them: waking a second one kills every free service mid-month.

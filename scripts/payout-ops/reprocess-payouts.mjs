@@ -47,7 +47,7 @@ const NEON_HTTP = (() => {
 const BOT_TOKEN = env.DISCORD_BOT_TOKEN;
 const GUILD_ID = env.DISCORD_GUILD_ID || "1565314110621753495";
 const WITHDRAWAL_LOG_CHANNEL_ID = env.WITHDRAWAL_LOG_CHANNEL_ID || "1565661347914453034";
-const API_BASE = process.env.OUTPOST_API_URL || "https://outpost-api-l9bm.onrender.com";
+const API_BASE = process.env.OUTPOST_API_URL || "https://outpost-api-n6bf.onrender.com";
 const SERVICE_KEY = env.KARMA_SYNC_KEY || env.KARMA_OSINT_KEY || "";
 
 const args = process.argv.slice(2);

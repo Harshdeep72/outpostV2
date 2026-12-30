@@ -1034,13 +1034,19 @@ export async function handleTaskClaim(
     wsButtons.push(new ButtonBuilder().setCustomId(`claim:copy:${claim.id}`).setLabel("📋 Copy Comment").setStyle(ButtonStyle.Secondary));
   }
 
+  const usedCommentRemovedTaskId = await hasUsedCommentRemovedInCampaign(db, discordId, task.campaignId);
+
   // Voluntary reject — claimer changed their mind. Same end-state as a
   // claim-expiry: slot reopens to #tasks, this user gets a permanent
   // block on re-claiming THIS specific task (anti-spam), and the reason
   // is logged to #rejected-tasks.
   wsButtons.push(
     new ButtonBuilder().setCustomId(`claim:reject:${claim.id}`).setLabel("Reject Task").setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId(`claim:commentremoved:${claim.id}`).setLabel("Comment Removed").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`claim:commentremoved:${claim.id}`)
+      .setLabel(usedCommentRemovedTaskId ? "Comment Removed (Limit Reached)" : "Comment Removed")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(Boolean(usedCommentRemovedTaskId)),
   );
 
   const wsMsg = await workspaceCh.send({ embeds: [wsEmbed], components: buildButtonRows(wsButtons) });
@@ -1264,9 +1270,14 @@ export async function handleAssignTaskCommand(interaction: ChatInputCommandInter
       new ButtonBuilder().setCustomId(`claim:copy:${claim.id}`).setLabel("📋 Copy Comment").setStyle(ButtonStyle.Secondary)
     );
   }
+  const usedCommentRemovedTaskId = await hasUsedCommentRemovedInCampaign(db, targetUser.id, task.campaignId);
   wsButtons.push(
     new ButtonBuilder().setCustomId(`claim:reject:${claim.id}`).setLabel("Reject Task").setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId(`claim:commentremoved:${claim.id}`).setLabel("Comment Removed").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`claim:commentremoved:${claim.id}`)
+      .setLabel(usedCommentRemovedTaskId ? "Comment Removed (Limit Reached)" : "Comment Removed")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(Boolean(usedCommentRemovedTaskId)),
   );
 
   const sentMsg = await workspaceCh.send({
@@ -1556,27 +1567,79 @@ export async function handleClaimRejectModal(interaction: ModalSubmitInteraction
 }
 
 /**
+ * Returns the task_id where this user already used "Comment Removed" in the
+ * given campaign, or null if they have not used it yet (or task has no campaign).
+ */
+async function hasUsedCommentRemovedInCampaign(
+  executor: any,
+  discordId: string,
+  campaignId: number | null | undefined,
+): Promise<number | null> {
+  if (campaignId == null) return null;
+  const r = await executor.execute(
+    sql`SELECT tcb.task_id
+          FROM task_claim_blocks tcb
+          JOIN tasks t ON t.id = tcb.task_id
+         WHERE tcb.discord_id = ${discordId}
+           AND tcb.reason = 'comment_removed_by_user'
+           AND t.campaign_id = ${campaignId}
+         LIMIT 1`,
+  );
+  if (r.rowCount === 0) return null;
+  return parseInt((r.rows[0] as any).task_id);
+}
+
+/**
  * "Comment Removed" button handler — worker reports the comment/post was removed
- * (or target post unavailable). Expires the claim, closes the task permanently
- * (`status = 'closed'`) so it NEVER returns to the #tasks pool, logs to
- * #rejected-tasks, and disables workspace buttons.
+ * (or target post unavailable). Limited to 1 use per worker per campaign.
+ * Expires the claim, closes the task permanently (`status = 'closed'`) so it
+ * NEVER returns to the #tasks pool, logs to #rejected-tasks, and disables
+ * workspace buttons.
  */
 export async function handleClaimCommentRemoved(interaction: ButtonInteraction, claimId: number) {
   await interaction.deferReply({ flags: 64 });
   const discordId = interaction.user.id;
 
   const txResult = await db.transaction(async (tx: any) => {
-    const r = await tx.execute(
-      sql`UPDATE claims
-            SET status = 'expired'
-          WHERE id = ${claimId}
-            AND status = 'claimed'
-            AND discord_id = ${discordId}
-        RETURNING task_id, workspace_message_id`,
+    const claimCheck = await tx.execute(
+      sql`SELECT c.task_id, c.workspace_message_id, t.campaign_id
+            FROM claims c
+            JOIN tasks t ON t.id = c.task_id
+           WHERE c.id = ${claimId}
+             AND c.status = 'claimed'
+             AND c.discord_id = ${discordId}
+             FOR UPDATE OF c`,
     );
-    if (r.rowCount === 0) return null;
-    const tId = parseInt((r.rows[0] as any).task_id);
-    const wsId = (r.rows[0] as any).workspace_message_id as string | null;
+    if (claimCheck.rowCount === 0) {
+      return { ok: false as const, reason: "not_active" as const };
+    }
+
+    const row = claimCheck.rows[0] as any;
+    const tId = parseInt(row.task_id);
+    const wsId = row.workspace_message_id as string | null;
+    const campaignId = row.campaign_id != null ? parseInt(row.campaign_id) : null;
+
+    // Serialize concurrent Comment Removed clicks by the same worker in the
+    // same campaign; locking only the claim row lets two different claims
+    // both pass the limit check before either inserts its block row.
+    if (campaignId != null) {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`comment_removed:${discordId}:${campaignId}`}))`,
+      );
+    }
+
+    const existingTaskId = await hasUsedCommentRemovedInCampaign(tx, discordId, campaignId);
+    if (existingTaskId !== null) {
+      return { ok: false as const, reason: "campaign_limit" as const, existingTaskId };
+    }
+
+    await tx.execute(
+      sql`UPDATE claims
+             SET status = 'expired'
+           WHERE id = ${claimId}
+             AND status = 'claimed'
+             AND discord_id = ${discordId}`,
+    );
 
     // Close the task permanently so it does NOT come back to the pool again.
     await tx.execute(
@@ -1592,10 +1655,15 @@ export async function handleClaimCommentRemoved(interaction: ButtonInteraction, 
           ON CONFLICT (task_id, discord_id) DO NOTHING`,
     );
 
-    return { taskId: tId, workspaceMessageId: wsId };
+    return { ok: true as const, taskId: tId, workspaceMessageId: wsId };
   });
 
-  if (!txResult) {
+  if (!txResult.ok) {
+    if (txResult.reason === "campaign_limit") {
+      return interaction.editReply({
+        content: `⛔ You can only use **Comment Removed** **once per campaign** (already used on Task #${txResult.existingTaskId} in this campaign). Use **Reject Task** if you cannot complete this task.`,
+      });
+    }
     return interaction.editReply({ content: "❌ This claim is no longer active." });
   }
 

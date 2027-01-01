@@ -5,13 +5,43 @@ on:
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
+permissions:
+  actions: write
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
-      - name: Ping Service
+      - name: Continuously ping Outpost Bot
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "Pinging Outpost Bot..."
-          curl -fsSL -m 15 "https://outpost-api-n6bf.onrender.com/api/health" || echo "Outpost pinged."
-          echo "Pinging Onboarding Bot..."
-          curl -fsSL -m 15 "https://reddit-microtasks-bot.onrender.com" || echo "Onboarding pinged."
+          ping_once() {
+            echo "$(date -u +%FT%TZ) pinging Outpost Bot..."
+            curl -fsSL -m 60 "https://outpost-api-n6bf.onrender.com/api/health" || echo "Outpost ping failed; retrying."
+          }
+
+          ping_once
+
+          # Stay alive for the full job budget (4 min interval, well under Render's
+          # 15 min free-service sleep timer) so Render never spins the bot down
+          # between GitHub schedule runs.
+          for _ in $(seq 1 87); do
+            sleep 240
+            ping_once
+          done
+
+          # Hand off to a fresh run before this 6-hour job ends. GitHub schedule
+          # delivery can be delayed for hours, so the chain must re-arm itself.
+          echo "Dispatching next keep-alive run..."
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/keep_alive.yml/dispatches" \
+            -d '{"ref":"main"}'
